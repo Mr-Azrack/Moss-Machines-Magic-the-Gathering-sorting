@@ -27,7 +27,7 @@
 #define EC_LOADING_SEEK_FAIL    "E517"
 #define EC_TRAY_X_LIMIT          "E518"
 #define EC_CYCLE_STOPPED          "E519"
-#define FIRMWARE_ID             "MOSS-3606101984DA0056"
+#define FIRMWARE_ID             "MOSS-3DCC3472229D09DB"
 
 #define REPORT_ERROR(code, msg) \
   do { \
@@ -1327,7 +1327,9 @@ bool tofRead8(uint16_t reg, uint8_t &value) {
   Wire.beginTransmission((uint8_t)0x29);
   Wire.write((uint8_t)(reg >> 8));
   Wire.write((uint8_t)reg);
-  uint8_t rc = Wire.endTransmission(false);
+  // Match the original Adafruit read8(): STOP after register address,
+  // followed by a separate one-byte read. Do not use repeated START here.
+  uint8_t rc = Wire.endTransmission(true);
   if (Wire.getWireTimeoutFlag()) return tofFail("I2C address timeout", reg, rc);
   if (rc != 0) return tofFail("I2C address error", reg, rc);
   uint8_t count = Wire.requestFrom((uint8_t)0x29, (uint8_t)1);
@@ -1363,37 +1365,47 @@ bool tofWaitBit(uint16_t reg, uint8_t mask) {
   return tofFail("sensor status timeout", reg, 0);
 }
 
-bool tofReadSingle(uint8_t &value) {
-  return tofWaitBit(VL6180X_REG_RESULT_RANGE_STATUS, 0x01)
-      && tofWrite8(VL6180X_REG_SYSRANGE_START, 0x01)
-      && tofWaitBit(VL6180X_REG_RESULT_INTERRUPT_STATUS_GPIO, 0x04)
-      && tofRead8(VL6180X_REG_RESULT_RANGE_VAL, value)
-      && tofWrite8(VL6180X_REG_SYSTEM_INTERRUPT_CLEAR, 0x07);
+// Do not use a reading from an unconfigured/brownout-reset sensor.
+bool tofCheckIdentity() {
+  uint8_t id, fresh;
+  if (!tofRead8(VL6180X_REG_IDENTIFICATION_MODEL_ID, id)) return false;
+  if (id != 0xB4) return tofFail("unexpected model ID", VL6180X_REG_IDENTIFICATION_MODEL_ID, id);
+  if (!tofRead8(VL6180X_REG_SYSTEM_FRESH_OUT_OF_RESET, fresh)) return false;
+  if (fresh & 0x01) return tofFail("sensor reset; power cycle required", VL6180X_REG_SYSTEM_FRESH_OUT_OF_RESET, fresh);
+  return true;
 }
 
-bool ReadRange(byte var1) {
-  uint8_t first, second;
-  tofFault = "none";
-  tofFaultReg = 0;
-  tofWireCode = 0;
-  const bool wasStarted = machineStarted;
-  if (tofReadSingle(first)) {
-    delay(10);
-    if (tofReadSingle(second)) {
-      range[var1 - 1] = first;
-      range[var1] = second;
-      delay(10);
-      return true;
-    }
+bool tofReadSingle(uint8_t &value, bool requireValid) {
+  uint8_t irq, status;
+  if (!tofCheckIdentity() ||
+      !tofWaitBit(VL6180X_REG_RESULT_RANGE_STATUS, 0x01) ||
+      !tofRead8(VL6180X_REG_RESULT_INTERRUPT_STATUS_GPIO, irq)) return false;
+
+  // If a previous shot completed after a failed transaction, discard it.
+  // Never treat its ready bit or result as a fresh measurement.
+  if (irq & 0x04) {
+    if (!tofWrite8(VL6180X_REG_SYSTEM_INTERRUPT_CLEAR, 0x07) ||
+        !tofRead8(VL6180X_REG_RESULT_INTERRUPT_STATUS_GPIO, irq)) return false;
+    if (irq & 0x04) return tofFail("stale range interrupt", VL6180X_REG_RESULT_INTERRUPT_STATUS_GPIO, irq);
   }
-  range[var1 - 1] = 255;
-  range[var1] = 255;
-  if (wasStarted && abortRequested) return false;
-  atHomePosition = false;
-  loadingReturnReady = false;
-  loadingRecoveryRequired = true;
-  StopMachine();
-  Serial.print(F("<Error,E502,ToF "));
+  if (!tofWrite8(VL6180X_REG_SYSRANGE_START, 0x01) ||
+      !tofWaitBit(VL6180X_REG_RESULT_INTERRUPT_STATUS_GPIO, 0x04) ||
+      !tofRead8(VL6180X_REG_RESULT_RANGE_STATUS, status) ||
+      !tofRead8(VL6180X_REG_RESULT_RANGE_VAL, value) ||
+      !tofWrite8(VL6180X_REG_SYSTEM_INTERRUPT_CLEAR, 0x07)) return false;
+  if (!tofCheckIdentity()) return false;
+  const uint8_t rangeStatus = status >> 4;
+  if (rangeStatus != VL6180X_ERROR_NONE || value == 0 || value == 255) {
+    if (requireValid) return tofFail("invalid optical range", VL6180X_REG_RESULT_RANGE_STATUS, rangeStatus);
+    // QuerySensors may run with an empty hopper. An optical out-of-range
+    // result is unknown distance, not a controller-position fault.
+    value = 255;
+  }
+  return true;
+}
+
+void tofLogFault(const __FlashStringHelper* prefix) {
+  Serial.print(prefix);
   Serial.print(tofFault);
   Serial.print(F(" reg=0x"));
   Serial.print(tofFaultReg, HEX);
@@ -1402,5 +1414,57 @@ bool ReadRange(byte var1) {
   Serial.print(F(" z="));
   Serial.print(zPositionSteps);
   Serial.println(F(">"));
+}
+
+bool ReadRange(byte var1) {
+  const bool wasStarted = machineStarted;
+  const bool requireValid = wasStarted && !atHomePosition;
+  // One initial attempt plus one bounded recovery at the SAME Z position.
+  // Both samples must come from the same successful attempt.
+  for (uint8_t attempt = 0; attempt < 2; ++attempt) {
+    uint8_t first, second;
+    tofFault = "none";
+    tofFaultReg = 0;
+    tofWireCode = 0;
+    if (wasStarted && checkEmergencyStop()) return false;
+    if (tofReadSingle(first, requireValid)) {
+      delay(10);
+      if (wasStarted && checkEmergencyStop()) return false;
+      if (tofReadSingle(second, requireValid)) {
+        delay(10);
+        if (wasStarted && checkEmergencyStop()) return false;
+        // A status-only query with either unknown reading reports unknown,
+        // rather than averaging a sentinel with a real distance.
+        if (!requireValid && (first == 255 || second == 255)) first = second = 255;
+        range[var1 - 1] = first;
+        range[var1] = second;
+        if (attempt) Serial.println(F("<Info,Tray,tofRecovered=1>"));
+        return true;
+      }
+    }
+    if (wasStarted && abortRequested) return false;
+    if (attempt == 0) {
+      tofLogFault(F("<Info,Tray,tofRetry="));
+      // Reinitialize only the AVR bus peripheral, not the sensor settings.
+      // A sensor reporting fresh reset still fails closed on the retry.
+      Wire.begin();
+      Wire.setWireTimeout(25000UL, true);
+      if (!delayWithStop(50)) {
+        // A stopped status query may have abortRequested already set.
+        // It must still be allowed to report a stationary controller.
+        if (wasStarted) return false;
+        delay(50);
+      }
+    }
+  }
+  range[var1 - 1] = 255;
+  range[var1] = 255;
+  if (wasStarted && abortRequested) return false;
+  atHomePosition = false;
+  loadingReturnReady = false;
+  loadingParked = false;
+  loadingRecoveryRequired = true;
+  StopMachine();
+  tofLogFault(F("<Error,E502,ToF "));
   return false;
 }
