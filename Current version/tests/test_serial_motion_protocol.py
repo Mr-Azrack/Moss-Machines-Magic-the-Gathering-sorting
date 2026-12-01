@@ -69,7 +69,7 @@ class SerialProtocolTests(unittest.TestCase):
     def test_park_waits_for_real_park_ack_not_startup_ready(self):
         h = Harness(b'<Arduino is ready><OK,LoadingParked>')
         self.assertEqual(h.send_to_arduino('ParkForLoading'), 'OK,LoadingParked')
-        self.assertEqual(h.ser.writes, [b'ParkForLoading'])
+        self.assertEqual(h.ser.writes, [b'ParkForLoading\n'])
 
     def test_query_sensor_skips_stale_acks(self):
         h = Harness(b'<Arduino is ready><OK,LoadingReady><Sensors,home=1,parkmode=endstops3>')
@@ -81,16 +81,16 @@ class SerialProtocolTests(unittest.TestCase):
         self.assertEqual(h.send_to_arduino('ParkForLoading'), 'Error,E517,X timeout')
 
     def test_firmware_probe_requires_specific_identity_frame(self):
-        h = Harness(b'<Arduino is ready><Firmware,MOSS-ENDSTOP-PARK-6>')
+        h = Harness(b'<Arduino is ready><Firmware,MOSS-ENDSTOP-PARK-7>')
         self.assertEqual(h.send_to_arduino('QueryFirmware'),
-                         'Firmware,MOSS-ENDSTOP-PARK-6')
+                         'Firmware,MOSS-ENDSTOP-PARK-7')
 
     def test_emergency_stop_does_not_wait_on_command_lock(self):
         h = Harness()
         h.serial_lock.acquire()
         try:
             self.assertTrue(h.emergency_stop())
-            self.assertEqual(h.ser.writes, [b'StopMachine'])
+            self.assertEqual(h.ser.writes, [b'\x18'])
         finally:
             h.serial_lock.release()
 

@@ -8,7 +8,7 @@ Adds:
 - Faster, thread-safe Arduino sensor monitoring.
 - Correct mapping of firmware endstop keys (xmin/xmax/etc.) to GUI labels.
 - Explicit Sort,<value> framing for card-routing commands.
-- A longer serial reply window while a physical sort or homing operation is in progress.
+- Motion-specific total reply deadlines without long blocking per-byte reads.
 - An immediate StopMachine write that can interrupt an active sort transaction.
 - A touchscreen-friendly detected COM-port dropdown with Refresh.
 - A touchscreen Arduino .ino firmware loader using arduino-cli.
@@ -59,7 +59,6 @@ _CONTROL_PREFIXES = (
     "CalibrateZ2",
 )
 
-_SORT_REPLY_TIMEOUT_SECONDS = 120
 _ARDUINO_FQBN = "arduino:avr:mega:cpu=atmega2560"
 
 
@@ -335,13 +334,32 @@ class ScannerGUI(BaseScannerGUI):
                 self.log_status(f"Unable to list COM ports: {exc}", error=True)
 
         ports = sorted(set(ports))
+        mega_ports = []
+        try:
+            cli = self._find_arduino_cli()
+            if cli:
+                board_list = subprocess.run(
+                    [cli, "board", "list"], capture_output=True, text=True,
+                    timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if board_list.returncode == 0:
+                    mega_ports = [
+                        line.split()[0] for line in board_list.stdout.splitlines()
+                        if "arduino:avr:mega" in line and line.split()
+                        and line.split()[0] in ports
+                    ]
+        except Exception:
+            pass
 
         combo = getattr(self, "serial_port_combo", None)
         if combo is not None:
             combo["values"] = ports
 
         current = self.serial_port_var.get().strip()
-        if current in ports:
+        if current in mega_ports:
+            selected = current
+        elif mega_ports:
+            selected = mega_ports[0]
+        elif current in ports:
             selected = current
         elif ports:
             selected = ports[0]
@@ -527,6 +545,57 @@ class ScannerGUI(BaseScannerGUI):
         except Exception:
             pass
 
+    def _auto_flash_mismatched_firmware(self, port):
+        """Upgrade stale controller firmware during the normal Connect handshake."""
+        if self.machine_started:
+            raise RuntimeError("Stop the machine before automatic firmware upload.")
+        firmware_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Main", "Main.ino")
+        sketch_dir = os.path.dirname(firmware_path)
+        cli = self._find_arduino_cli()
+        if not cli or not os.path.isfile(firmware_path):
+            raise RuntimeError("Cannot auto-update: Arduino CLI or Current version/Main/Main.ino is missing.")
+        from firmware_version import current_firmware_id, write_firmware_id
+        expected_id = current_firmware_id(sketch_dir)
+        written_id = write_firmware_id(sketch_dir)
+        if written_id != expected_id:
+            raise RuntimeError("Firmware build ID changed during update preparation; retry the GUI connection.")
+        self.FIRMWARE_PROTOCOL = f"Firmware,{expected_id}"
+
+        self.root.after(0, lambda: self.log_status(
+            "Firmware mismatch detected; compiling and uploading the current local firmware..."))
+        serial_obj = getattr(self.scanner, "ser", None)
+        if serial_obj is not None:
+            try:
+                serial_obj.close()
+            except Exception:
+                pass
+            self.scanner.ser = None
+
+        common = {"capture_output": True, "text": True, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        compile_result = subprocess.run(
+            [cli, "compile", "--fqbn", _ARDUINO_FQBN, sketch_dir],
+            timeout=180, **common)
+        if compile_result.returncode != 0:
+            details = (compile_result.stderr or compile_result.stdout or "Compile failed").strip()
+            raise RuntimeError(f"Automatic firmware compile failed:\n{details[-1800:]}")
+
+        upload_result = subprocess.run(
+            [cli, "upload", "-p", port, "--fqbn", _ARDUINO_FQBN, sketch_dir],
+            timeout=120, **common)
+        if upload_result.returncode != 0:
+            details = (upload_result.stderr or upload_result.stdout or "Upload failed").strip()
+            raise RuntimeError(f"Automatic firmware upload failed:\n{details[-1800:]}")
+
+        self.scanner.serial_port = port
+        self.scanner.baud_rate = int(getattr(self.scanner, "baud_rate", 9600) or 9600)
+        if not self.scanner.init_serial():
+            raise RuntimeError("Firmware uploaded, but the Arduino did not reconnect.")
+        protocol = self.scanner.send_to_arduino("QueryFirmware")
+        if protocol != self.FIRMWARE_PROTOCOL:
+            raise RuntimeError(f"Firmware upload verification failed: received {protocol!r}.")
+        self.root.after(0, lambda: self.log_status("Firmware updated and verified; home before sorting."))
+        return protocol
+
     def _upload_firmware(self):
         """Compile and upload the selected .ino to the selected Mega COM port."""
         if self.machine_started:
@@ -576,6 +645,11 @@ class ScannerGUI(BaseScannerGUI):
 
         def worker():
             try:
+                local_sketch = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Main", "Main.ino")
+                if os.path.normcase(os.path.abspath(firmware_path)) == os.path.normcase(local_sketch):
+                    from firmware_version import write_firmware_id
+                    build_id = write_firmware_id(sketch_dir)
+                    self.FIRMWARE_PROTOCOL = f"Firmware,{build_id}"
                 compile_result = subprocess.run(
                     [cli, "compile", "--fqbn", _ARDUINO_FQBN, sketch_dir],
                     capture_output=True,
@@ -650,33 +724,14 @@ class ScannerGUI(BaseScannerGUI):
         return super().send_arduino_command(cmd)
 
     def stop_machine(self):
-        """Send StopMachine immediately, even while a sort owns the serial lock."""
-        serial_obj = None
-        try:
-            if self.scanner:
-                serial_obj = getattr(self.scanner, "ser", None)
-        except Exception:
-            serial_obj = None
+        """Emergency stop immediately, then verify actual firmware state.
 
-        if serial_obj is None:
-            return super().stop_machine()
-
-        try:
-            # Do not use scanner.send_to_arduino() here.  A running Sort command
-            # holds its transaction lock while waiting for the physical cycle to
-            # finish.  Writing directly lets the firmware see StopMachine now.
-            serial_obj.write(b"StopMachine")
-            serial_obj.flush()
-
-            self.machine_started = False
-            self.machine_state_label.configure(text="● STOPPED", fg="#ff4444")
-            self.start_machine_btn.configure(state=tk.NORMAL)
-            self.stop_machine_btn.configure(state=tk.DISABLED)
-            self._update_controls_state()
-            self.log_status("✓ EMERGENCY STOP sent to Arduino")
-        except Exception as exc:
-            self.log_status(f"✗ Emergency stop failed: {exc}", error=True)
-            self.log_error("E405", f"StopMachine:{exc}")
+        Never claim STOPPED merely because a serial write completed: a lost
+        command would otherwise enable manual jog while firmware is STARTED.
+        The base implementation sends the same out-of-band emergency stop,
+        marks location uncertain, and reconciles with QuerySensors.
+        """
+        return super().stop_machine()
 
     def _send_arduino(self, cmd):
         """Frame card-routing values as explicit Sort commands."""
@@ -692,31 +747,11 @@ class ScannerGUI(BaseScannerGUI):
 
         wire_cmd = text if is_control else f"Sort,{text}"
 
-        # Sort and homing commands can involve long physical motion. Keep their
-        # transaction open until the Arduino reports completion so the GUI does
-        # not falsely report a timeout while the machine is still moving.
-        serial_obj = None
-        old_timeout = None
-        if wire_cmd.startswith("Sort,") or wire_cmd in (
-            "StartMachine", "HomeButton", "ParkForLoading", "ReturnFromLoading"
-        ):
-            try:
-                serial_obj = getattr(self.scanner, "ser", None)
-                if serial_obj is not None:
-                    old_timeout = serial_obj.timeout
-                    serial_obj.timeout = _SORT_REPLY_TIMEOUT_SECONDS
-            except Exception:
-                serial_obj = None
-                old_timeout = None
-
-        try:
-            return super()._send_arduino(wire_cmd)
-        finally:
-            if serial_obj is not None and old_timeout is not None:
-                try:
-                    serial_obj.timeout = old_timeout
-                except Exception:
-                    pass
+        # Keep the serial port's per-byte read timeout short (0.25s).
+        # OptimizedCardScanner.send_to_arduino already enforces the overall
+        # 100-second motion deadline. Raising serial.timeout to 120 seconds
+        # can strand a scan thread after a lost reply and suppress the next scan.
+        return super()._send_arduino(wire_cmd)
 
     def _queue_sensor_snapshot(self, snapshot):
         """Keep only the newest sensor snapshot so the display never falls behind."""
@@ -770,7 +805,7 @@ class ScannerGUI(BaseScannerGUI):
                     name = gui_key.replace("_", "-").upper()
                     label.configure(text=f"{name}: {status}", fg=color)
 
-            if "started" in snapshot:
+            if "started" in snapshot and not self._stop_pending:
                 started_state = int(snapshot["started"]) == 1
                 self.sensor_data["started"] = int(started_state)
 

@@ -49,12 +49,12 @@ class FullHeightDropTests(unittest.TestCase):
         lift = tray.index('Move1(1, CARRY_CLEARANCE_STEPS, zespeed)')
         height_check = tray.index('if (zPositionSteps != 0)', lift)
         x_out = tray.index(
-            'Move4(moveToDirectionX, moveToDirectionY, absX, 0)', height_check)
+            'MoveTrayX(moveToDirectionX, absX)', height_check)
         y_out = tray.index(
             'Move4(moveToDirectionX, moveToDirectionY, 0, absY)', x_out)
         release = tray.index('releaseCardAtTravelHeight()', y_out)
         x_return = tray.index(
-            'Move4(moveBackDirectionX, moveBackDirectionY, absX, 0)', release)
+            'MoveTrayX(moveBackDirectionX, absX)', release)
         y_return = tray.index(
             'Move4(moveBackDirectionX, moveBackDirectionY, 0, absY)', x_return)
         self.assertLess(lift, height_check)

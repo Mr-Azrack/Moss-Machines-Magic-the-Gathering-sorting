@@ -59,6 +59,7 @@ import urllib.parse
 import sqlite3
 import glob
 from error_codes import ERROR_CODES, lookup as _ec_lookup, format_log as _elog
+from firmware_version import current_firmware_id
 
 # Plugin support
 try:
@@ -155,8 +156,10 @@ class ScannerGUI:
         # Detection state
         self.current_frame = None
         self.detection_info = None
-        # Prevent overlapping scans
+        # Prevent overlapping scans and repeated recognition of one visible card
         self._scan_in_progress = False
+        self._scan_latched = False
+        self._light_calibrating = False
         # Exposure normalization state (to reduce flashing)
         self._last_v_median = None
         self._target_v = 120
@@ -188,6 +191,8 @@ class ScannerGUI:
         self._loading_position_uncertain = False
         self._firmware_verified = False
         self._loading_recovery_required = False
+        self._stop_pending = False
+        self._stop_generation = 0
         self._arduino_tx_lock = threading.Lock()  # serialize plugin and scanner command/reply pairs
         # Camera canvas size (adjustable to make UI fit on smaller screens)
         self.canvas_width = 600
@@ -590,7 +595,19 @@ class ScannerGUI:
         conn_row.pack(pady=8, padx=10)
         
         tk.Label(conn_row, text="Port:", bg='#1a1a1a', fg='#fff', font=('Arial', 9)).pack(side=tk.LEFT, padx=3)
-        self.serial_port_var = tk.StringVar(value="COM3")
+        default_serial_port = "COM3"
+        try:
+            from serial.tools import list_ports
+            arduino_ports = [
+                p.device for p in list_ports.comports()
+                if "arduino" in (p.description or "").lower()
+                or "arduino" in (p.manufacturer or "").lower()
+            ]
+            if arduino_ports:
+                default_serial_port = arduino_ports[0]
+        except Exception:
+            pass
+        self.serial_port_var = tk.StringVar(value=default_serial_port)
         tk.Entry(conn_row, textvariable=self.serial_port_var, width=8, bg='#404040', fg='#fff', insertbackground='#fff').pack(side=tk.LEFT, padx=3)
         
         tk.Label(conn_row, text="Baud:", bg='#1a1a1a', fg='#fff', font=('Arial', 9)).pack(side=tk.LEFT, padx=(10, 3))
@@ -700,7 +717,44 @@ class ScannerGUI:
                           selectcolor='#404040', font=('Arial', 8), width=10)
             cb.grid(row=i//4, column=i%4, sticky=tk.W, padx=3, pady=1)
             self.motor_checkboxes[name] = cb
-        
+
+        # D8 is PWM-capable in the active MOSS-ENDSTOP-PARK-7 firmware.
+        # Keep an explicit Apply button so slider movement never floods serial.
+        light_frame = tk.Frame(motor_frame, bg='#1a1a1a')
+        light_frame.pack(fill=tk.X, padx=10, pady=(2, 6))
+        tk.Label(light_frame, text="Manual fine-tune PWM:", bg='#1a1a1a',
+                 fg='#fff', font=('Arial', 8)).pack(side=tk.LEFT, padx=(0, 6))
+        self.light_brightness_var = tk.IntVar(value=100)
+        self.light_brightness_value = tk.Label(
+            light_frame, text="100 / 255", bg='#1a1a1a', fg='#00ff00',
+            font=('Consolas', 8), width=10)
+        self.light_brightness_value.pack(side=tk.RIGHT, padx=(6, 0))
+        self.light_brightness_scale = tk.Scale(
+            light_frame, from_=0, to=255, orient=tk.HORIZONTAL,
+            variable=self.light_brightness_var, showvalue=False,
+            command=self._update_light_brightness_label,
+            bg='#1a1a1a', fg='#fff', troughcolor='#404040',
+            highlightthickness=0, length=190)
+        self.light_brightness_scale.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+        self.apply_light_button = tk.Button(
+            light_frame, text="Apply", command=self.apply_light_brightness,
+            bg='#607D8B', fg='white', font=('Arial', 8, 'bold'),
+            padx=8, pady=2, relief=tk.FLAT)
+        self.apply_light_button.pack(side=tk.RIGHT, padx=(6, 0))
+        self.light_hint_label = tk.Label(
+            motor_frame,
+            text="Slider is a selection; firmware applies it only while the sorter is stopped.",
+            bg='#1a1a1a', fg='#aaa', font=('Arial', 8))
+        self.light_hint_label.pack(anchor=tk.W, padx=12, pady=(0, 4))
+        self.auto_light_button = tk.Button(
+            motor_frame, text="AUTO-ADJUST GLARE",
+            command=self.start_light_calibration,
+            bg='#4CAF50', fg='white', font=('Arial', 8, 'bold'),
+            padx=10, pady=4, relief=tk.FLAT)
+        self.auto_light_button.pack(anchor=tk.W, padx=12, pady=(0, 5))
+        self.light_hint_label.configure(
+            text="Use Auto-Adjust with a matte card in view; the slider remains for manual fine tuning.")
+
         # Movement controls - compact
         self._section_label(frame, "MANUAL MOVEMENT")
         move_frame = tk.Frame(frame, bg='#1a1a1a', relief=tk.SUNKEN, bd=1)
@@ -2103,7 +2157,7 @@ class ScannerGUI:
                 self.scanner.auto_vector_when_unfiltered = False
                 self.scanner.vector_searcher = None
     
-    FIRMWARE_PROTOCOL = "Firmware,MOSS-ENDSTOP-PARK-6"
+    FIRMWARE_PROTOCOL = f"Firmware,{current_firmware_id()}"
 
     def connect_arduino(self):
         """Use the tested native serial protocol for all physical movement.
@@ -2156,9 +2210,14 @@ class ScannerGUI:
                 ok = bool(self.scanner.init_serial())
                 if ok:
                     protocol = self.scanner.send_to_arduino("QueryFirmware")
+                    if protocol != self.FIRMWARE_PROTOCOL:
+                        auto_flash = getattr(self, "_auto_flash_mismatched_firmware", None)
+                        if callable(auto_flash):
+                            protocol = auto_flash(port)
                     if protocol == self.FIRMWARE_PROTOCOL:
                         sensors = self.scanner.send_to_arduino("QuerySensors")
             except Exception as exc:
+                ok = False
                 self.root.after(0, lambda detail=str(exc):
                                 self.log_status(f"Arduino connection error: {detail}", error=True))
 
@@ -2217,6 +2276,8 @@ class ScannerGUI:
             return False
         try:
             started = int(parts['started']) == 1
+            if started and getattr(self, '_stop_pending', False):
+                return False
             parked = int(parts['parked']) == 1
             ready = int(parts['loadready']) == 1
             home = int(parts['home']) == 1
@@ -2377,6 +2438,7 @@ class ScannerGUI:
                 "The machine will seek its hardware endstops. Continue?"):
             return
 
+        generation = self._stop_generation
         self._loading_motion_active = True
         self._update_controls_state()
         self.log_status("→ " + command)
@@ -2391,7 +2453,15 @@ class ScannerGUI:
 
             def completed():
                 self._loading_motion_active = False
+                if generation != self._stop_generation:
+                    self._update_controls_state()
+                    return
+                starting = command == "StartMachine" and response == expected
+                if starting:
+                    self._stop_pending = False
                 got_position = self._apply_loading_sensor_status(sensors)
+                if starting and not got_position:
+                    self._stop_pending = True
                 if response and expected in str(response) and got_position:
                     self.log_status("✓ " + command + " complete")
                 else:
@@ -2411,32 +2481,38 @@ class ScannerGUI:
         self._run_control_motion("HomeButton", "OK,MachineHomed")
 
     def stop_machine(self):
-        """Send STOP immediately even when a sorting/parking transaction is busy."""
+        """Block sorting immediately and verify the controller stopped."""
         if not self._firmware_verified or not self._arduino_connected():
             self.log_status("Arduino firmware not connected/verified", error=True)
             return
-        if not self.scanner.emergency_stop():
-            self.log_status("STOP transmit failed — use the hardware stop", error=True)
-            return
-
-        # Do not wait on the serial transaction lock in the Tk GUI thread.
-        # Mid-stroke position must be treated as unsafe until rechecked.
+        self._stop_generation += 1
+        generation = self._stop_generation
+        self._stop_pending = True
         self._loading_position_uncertain = True
-        self.log_status("STOP sent. Verify position; empty hopper before recovery.", error=True)
         self._update_controls_state()
+        if not self.scanner.emergency_stop():
+            self.log_status("STOP transmit failed. Use the hardware stop.", error=True)
+            return
+        self.log_status("STOP sent; waiting for controller confirmation.")
 
         def reconcile():
-            # Existing in-flight read must finish before the status query.
-            # The firmware polls STOP during homing, sorting and parking.
+            # Stop discards any command already queued at the controller.
+            # A second status query covers a first query caught in that flush.
             response = self._send_arduino("QuerySensors")
-            self.root.after(0, lambda value=response: self._stop_status_ready(value))
+            if not str(response or "").startswith("Sensors,"):
+                response = self._send_arduino("QuerySensors")
+            self.root.after(0, lambda: self._stop_status_ready(generation, response))
 
         threading.Thread(target=reconcile, daemon=True).start()
 
-    def _stop_status_ready(self, response):
-        if not self._apply_loading_sensor_status(response):
+    def _stop_status_ready(self, generation, response):
+        if generation != self._stop_generation:
+            return
+        if self._apply_loading_sensor_status(response):
+            self.log_status("STOP verified by the controller.")
+        else:
             self._loading_position_uncertain = True
-            self.log_status("STOP acknowledged by serial write, but position status is unknown", error=True)
+            self.log_status("STOP could not be verified. Use the hardware stop.", error=True)
         self._update_controls_state()
 
     def _update_controls_state(self):
@@ -2448,12 +2524,24 @@ class ScannerGUI:
         recovery = self._loading_recovery_required
         active = self.machine_started
         homed = bool(self.sensor_data.get('home'))
+        calibrating_light = getattr(self, '_light_calibrating', False)
 
-        can_home = connected and not (busy or parked or uncertain or active)
+        can_home = connected and not (busy or parked or uncertain or active or calibrating_light)
         can_manual = can_home and not recovery
         can_park = can_manual and homed and not getattr(self, '_scan_in_progress', False)
-        can_return = connected and parked and not (busy or uncertain or active or recovery)
-        can_start = connected and homed and not (busy or parked or uncertain or active or recovery)
+        can_return = connected and parked and not (busy or uncertain or active or recovery or calibrating_light)
+        can_start = connected and homed and not (busy or parked or uncertain or active or recovery or calibrating_light)
+        can_set_lights = connected and not (busy or parked or uncertain or active or calibrating_light)
+        if hasattr(self, 'apply_light_button'):
+            self.apply_light_button.configure(state=tk.NORMAL if can_set_lights else tk.DISABLED)
+        if hasattr(self, 'light_hint_label'):
+            if not connected:
+                light_hint = "Connect to verified Arduino firmware before applying the selected brightness."
+            elif busy or parked or uncertain or active:
+                light_hint = "Brightness is locked during motion or sorting; apply after the held card is clear and STOP."
+            else:
+                light_hint = "Selected value only; press Apply while stopped to set the camera light."
+            self.light_hint_label.configure(text=light_hint)
         self.home_btn.configure(state=tk.NORMAL if can_home else tk.DISABLED)
         for checkbox in self.motor_checkboxes.values():
             checkbox.configure(state=tk.NORMAL if can_manual else tk.DISABLED)
@@ -2492,6 +2580,153 @@ class ScannerGUI:
         self.machine_state_label.configure(text=label, fg=color)
         self.loading_hint_label.configure(text=hint)
         self._refresh_scan_mode_label()
+
+    def _update_light_brightness_label(self, value=None):
+        if hasattr(self, "light_brightness_value"):
+            brightness = int(float(value)) if value is not None else self.light_brightness_var.get()
+            self.light_brightness_value.configure(text=f"{brightness} / 255")
+
+    def start_light_calibration(self):
+        """Sweep PWM levels against a card in the live camera view and pick the clearest."""
+        if (self.machine_started or self.machine_parked_for_loading or
+                self._loading_motion_active or self._stop_pending):
+            self.log_status("Stop sorting and finish STOP recovery before light calibration", error=True)
+            return
+        if self._scan_in_progress or self._light_calibrating:
+            self.log_status("Wait for the current scan or light calibration to finish", error=True)
+            return
+        if not self.running or self.current_frame is None:
+            self.log_status("Start the live camera before auto-adjusting the lights", error=True)
+            return
+        if not self._arduino_connected() or not self._firmware_verified:
+            self.log_status("Connect the verified Arduino firmware before light calibration", error=True)
+            return
+        frame = self.current_frame.copy()
+        if self.scanner._find_card_contour(frame) is None:
+            self.log_status("Place a flat matte card in the camera view, then auto-adjust the lights", error=True)
+            return
+
+        self._light_calibrating = True
+        self._scan_latched = True
+        self.auto_light_button.configure(state=tk.DISABLED)
+        self.light_hint_label.configure(
+            text="Sampling PWM levels on the visible card; sorting scans are paused.")
+        self.log_status("Auto light calibration started; keep the card still in view")
+        self._update_controls_state()  # lock START and manual light changes during the PWM sweep
+        threading.Thread(target=self._auto_light_calibration_worker, daemon=True).start()
+
+    @staticmethod
+    def _light_frame_quality(frame, contour):
+        """Score usable exposure while penalizing broad, clipped specular highlights."""
+        try:
+            points = np.asarray(contour).reshape(-1, 2).astype(np.int32)
+            mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+            cv2.fillConvexPoly(mask, points, 255)
+            mask = cv2.erode(mask, np.ones((9, 9), dtype=np.uint8), iterations=1)
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            pixels = hsv[mask > 0]
+            if pixels.shape[0] < 1000:
+                return None
+            saturation = pixels[:, 1]
+            value = pixels[:, 2].astype(np.float32)
+            glare = float(np.mean((value >= 248) & (saturation <= 70)))
+            underexposed = float(np.mean(value < 45))
+            median = float(np.median(value))
+            p95 = float(np.percentile(value, 95))
+            score = (220.0 * glare + 50.0 * underexposed
+                     + 0.02 * max(0.0, 85.0 - median)
+                     + 0.015 * max(0.0, p95 - 240.0))
+            return score, glare * 100.0, median
+        except Exception:
+            return None
+
+    def _auto_light_calibration_worker(self):
+        previous = int(self.light_brightness_var.get())
+        samples = []
+        error = None
+        best = None
+        try:
+            for level in (255, 224, 192, 160, 128, 96, 64, 32):
+                if (self.machine_started or self._loading_motion_active or
+                        self._stop_pending or not self._arduino_connected()):
+                    raise RuntimeError("Sorter state or Arduino connection changed during calibration")
+                with self._arduino_tx_lock:
+                    response = self.scanner.send_to_arduino(f"SetLight,{level}")
+                if not response or f"Light={level}" not in response:
+                    raise RuntimeError(f"Arduino did not acknowledge light level {level}")
+                time.sleep(0.35)
+                frame = self.current_frame
+                if frame is None:
+                    continue
+                frame = frame.copy()
+                contour = self.scanner._find_card_contour(frame)
+                quality = self._light_frame_quality(frame, contour) if contour is not None else None
+                if quality is not None:
+                    score, glare_percent, median = quality
+                    samples.append((score, glare_percent, median, level))
+
+            if not samples:
+                raise RuntimeError("No stable card image was available during the light sweep")
+            _, glare_percent, median, best = min(samples, key=lambda sample: sample[0])
+            with self._arduino_tx_lock:
+                response = self.scanner.send_to_arduino(f"SetLight,{best}")
+            if not response or f"Light={best}" not in response:
+                raise RuntimeError("Arduino did not acknowledge the selected light level")
+        except Exception as exc:
+            error = str(exc)
+            try:
+                if self._arduino_connected() and not self.machine_started:
+                    with self._arduino_tx_lock:
+                        self.scanner.send_to_arduino(f"SetLight,{previous}")
+            except Exception:
+                pass
+
+        def finish():
+            self._light_calibrating = False
+            self.auto_light_button.configure(state=tk.NORMAL)
+            self._update_controls_state()
+            if error is None and best is not None:
+                self.light_brightness_var.set(best)
+                self._update_light_brightness_label()
+                self.light_hint_label.configure(
+                    text=f"Auto-set to {best}/255; measured diffuse highlight area {glare_percent:.2f}%.")
+                self.log_status(
+                    f"Auto light calibration selected {best}/255 "
+                    f"(median card brightness {median:.0f}, glare {glare_percent:.2f}%)")
+            else:
+                self.light_brightness_var.set(previous)
+                self._update_light_brightness_label()
+                self.light_hint_label.configure(
+                    text="Calibration stopped; previous light level restored. Keep a matte card flat in view.")
+                self.log_status(f"Auto light calibration stopped: {error}", error=True)
+
+        self.root.after(0, finish)
+
+    def apply_light_brightness(self):
+        """Apply PWM directly through the verified serial client; no motion command is sent."""
+        if (self.machine_started or self.machine_parked_for_loading or
+                self._loading_motion_active or self._stop_pending):
+            self.log_status("Stop sorting and finish loading/STOP recovery before changing lights", error=True)
+            return
+        if not self._arduino_connected():
+            self.log_status("Arduino serial link is closed; reconnect before applying brightness", error=True)
+            return
+        if not self._firmware_verified:
+            self.log_status("Arduino firmware is not verified; reconnect before applying brightness", error=True)
+            return
+        brightness = max(0, min(255, int(self.light_brightness_var.get())))
+        try:
+            # The light-only command is safe at any head position. Serialize it
+            # with other serial traffic, while avoiding motion-position gating.
+            with self._arduino_tx_lock:
+                response = self.scanner.send_to_arduino(f"SetLight,{brightness}")
+        except Exception as error:
+            response = None
+            self.log_status(f"Light serial error: {error}", error=True)
+        if response and f"Light={brightness}" in response:
+            self.log_status(f"Camera light brightness set to {brightness}/255")
+        else:
+            self.log_status(f"Light brightness command failed: {response or 'no Arduino acknowledgement'}", error=True)
 
     def toggle_motor(self, name):
         """Toggle motor/relay"""
@@ -2572,9 +2807,31 @@ class ScannerGUI:
         if not self._firmware_verified and cmd not in ("QueryFirmware", "QuerySensors"):
             return None
         with self._arduino_tx_lock:
+            if cmd.startswith('Sort,') and not self._sort_cycle_allowed_for_camera():
+                return None
+            if (self._stop_pending and self._loading_position_uncertain
+                    and cmd not in ("QueryFirmware", "QuerySensors", "QueryParams")):
+                return None
             try:
-                return self.scanner.send_to_arduino(cmd)
+                response = self.scanner.send_to_arduino(cmd)
+                if response and "|PickupDiag:" in str(response):
+                    response, diagnostics = str(response).split("|PickupDiag:", 1)
+                    self.root.after(
+                        0,
+                        lambda details=diagnostics: self.log_status(
+                            "Pickup telemetry: " + details
+                        ),
+                    )
+                if (cmd.startswith("Sort,") or cmd == "RejectCard") and (not response or str(response).startswith("Error,")):
+                    self._stop_pending = True
+                    self._loading_position_uncertain = True
+                    self.root.after(0, self.stop_machine)
+                return response
             except Exception as error:
+                if cmd.startswith("Sort,") or cmd == "RejectCard":
+                    self._stop_pending = True
+                    self._loading_position_uncertain = True
+                    self.root.after(0, self.stop_machine)
                 self.root.after(0, lambda detail=str(error):
                                 self.log_status("Arduino serial: " + detail, error=True))
                 return None
@@ -3025,6 +3282,8 @@ class ScannerGUI:
         Preserve disconnected/offline image-recognition behavior, but a
         connected controller is only allowed to sort in STARTED state.
         """
+        if getattr(self, '_stop_pending', False):
+            return False
         if not self._arduino_connected():
             return not (self._loading_motion_active or self._loading_position_uncertain)
         return bool(
@@ -3037,7 +3296,10 @@ class ScannerGUI:
         )
 
     def _video_loop(self):
-        """Video processing loop"""
+        """Video processing loop."""
+        hits = 0
+        misses = 0
+        stable_card = False
         while self.running:
             if getattr(self, 'camera_plugin', None):
                 try:
@@ -3060,25 +3322,28 @@ class ScannerGUI:
             self.current_frame = frame.copy()
             display_frame = frame.copy()
             
-            # Normalize brightness to reduce flashing before detection
-            # Display-normalized frame to reduce flashing, but use raw frame for detection
-            try:
-                proc_frame = self._normalize_brightness(frame)
-            except Exception:
-                proc_frame = frame
-
-            # Use original/raw frame for contour detection to match the Original recognition pipeline
             card_approx = self.scanner._find_card_contour(frame)
-            
-            if card_approx is not None:
+            if card_approx is None:
+                hits = 0
+                misses += 1
+                if misses >= 3:
+                    stable_card = False
+                    # Unlock only after the card has physically left the camera view.
+                    self._scan_latched = False
+            else:
+                misses = 0
+                hits += 1
+                if hits >= 3:
+                    stable_card = True
                 cv2.drawContours(display_frame, [card_approx], -1, (0, 255, 0), 3)
-                cv2.putText(display_frame, "CARD DETECTED", (10, 30),
-                           cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-                
+
+            if card_approx is not None and hits >= 3:
                 # Only start a scan if cooldown has passed and no scan in progress.
                 if (self.auto_scan and self._sort_cycle_allowed_for_camera()
+                        and not self._light_calibrating
                         and (time.time() - self.last_scan_time) > self.scan_cooldown
-                        and not getattr(self, '_scan_in_progress', False)):
+                        and not getattr(self, '_scan_in_progress', False)
+                        and not getattr(self, '_scan_latched', False)):
                     # Show immediate UI feedback that scanning will occur
                     try:
                         self.detection_info = {'status': 'scanning', 'message': 'Scanning...'}
@@ -3087,6 +3352,7 @@ class ScannerGUI:
                     # Set in-progress flag and schedule the heavy work shortly so the UI can update first
                     try:
                         self._scan_in_progress = True
+                        self._scan_latched = True
                         self.root.after(10, lambda f=frame.copy(), a=card_approx.copy(): threading.Thread(target=self._run_scan_thread, args=(f, a), daemon=True).start())
                     except Exception:
                         # Fallback to immediate thread start
@@ -3094,10 +3360,11 @@ class ScannerGUI:
                             threading.Thread(target=self._run_scan_thread, args=(frame.copy(), card_approx.copy()), daemon=True).start()
                         except Exception:
                             pass
-            else:
-                cv2.putText(display_frame, "NO CARD", (10, 30),
-                           cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-            
+            label = "CARD DETECTED" if stable_card else "NO CARD"
+            color = (0, 255, 0) if stable_card else (0, 0, 255)
+            cv2.putText(display_frame, label, (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
+
             if self.detection_info:
                 self._draw_detection_info(display_frame, self.detection_info)
 
@@ -3179,6 +3446,9 @@ class ScannerGUI:
     def _run_scan_thread(self, frame, card_approx):
         """Run the heavy scan work in a background thread. GUI updates should be scheduled via root.after inside called functions."""
         try:
+            if self._light_calibrating:
+                self.root.after(0, lambda: self.log_status("Scan skipped during light calibration"))
+                return
             try:
                 self._perform_scan(frame, card_approx)
             except Exception as e:
@@ -3208,161 +3478,140 @@ class ScannerGUI:
         
         card_approx = self.scanner._find_card_contour(self.current_frame)
         if card_approx is not None:
-            self._perform_scan(self.current_frame, card_approx)
+            if getattr(self, "_scan_latched", False):
+                self.log_status("One identification attempt already made; clear this card from camera before retry", error=True)
+                return
+            if getattr(self, "_scan_in_progress", False):
+                self.log_status("A scan is already in progress", error=True)
+                return
+            self._scan_in_progress = True
+            self._scan_latched = True
+            threading.Thread(
+                target=self._run_scan_thread,
+                args=(self.current_frame.copy(), card_approx),
+                daemon=True,
+            ).start()
         else:
             self.log_status("✗ No card detected", error=True)
             self.log_error('E203', 'manual_scan')
     
     def _perform_scan(self, frame, card_approx):
-        """Scan card"""
+        """Capture the card and execute only a server-authorized mechanical route."""
         if not self._sort_cycle_allowed_for_camera():
             self.log_status("Scanner paused: machine stopped, parked or unverified", error=True)
             return
+        sorting_mode = self.sorting_var.get()
         try:
-            scan_image_path = None
-            try:
-                warped = self.scanner._get_perspective_corrected_card(frame, card_approx)
-                if warped is not None:
-                    # Ensure vertical orientation
-                    h, w = warped.shape[:2]
-                    if w > h:
-                        warped = cv2.rotate(warped, cv2.ROTATE_90_CLOCKWISE)
-                        h, w = warped.shape[:2]
+            threshold = float(self.threshold_var.get())
+        except (TypeError, ValueError):
+            threshold = 1000000
 
-                    # Final sanity: vertical required
-                    if h > w:
-                        scans_dir = os.path.join('Collection', 'ScanImages')
-                        os.makedirs(scans_dir, exist_ok=True)
-                        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                        # product_id may not be known yet; fill after recognition if needed
-                        tmp_name = f"scan_{ts}_{int(time.time()*1000)}.jpg"
-                        scan_image_path = os.path.join(scans_dir, tmp_name)
-                        cv2.imwrite(scan_image_path, warped, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-            except Exception as _e:
-                scan_image_path = None
+        plugin = getattr(self, "recognition_plugin", None)
+        if plugin is None:
+            self.log_status("Server recognition is unavailable; card held for review", error=True)
+            return
+        try:
+            decision = plugin.recognize(
+                frame, card_approx, self.scanner,
+                sort_mode=sorting_mode, threshold=threshold,
+                game=self.game_var.get(),
+            )
+        except Exception as exc:
+            self.detection_info = {"status": "review", "message": "Server decision unavailable"}
+            self.log_status(f"Server decision unavailable; card held ({type(exc).__name__})", error=True)
+            self.log_error("E305", str(exc))
+            return
 
-            # A plugin may supply an OCR/recognition opinion, but it cannot
-            # bypass the built-in pHash + printing-identity safety gate.
-            plugin_info = None
-            if getattr(self, 'recognition_plugin', None):
+        if not isinstance(decision, dict) or decision.get("server_authority") is not True:
+            self.log_status("Invalid server response; card held for review", error=True)
+            return
+        if decision.get("authorized") is not True:
+            reason = str(decision.get("reason") or decision.get("status") or "review")
+            candidate = decision.get("candidate") or {}
+            request_id = decision.get("request_id")
+            review_scan_id = decision.get("review_scan_id")
+            reject_destination = decision.get("reject_destination")
+            name = candidate.get("name") or "Card identity unresolved"
+            self.detection_info = {
+                "status": "review", "message": reason, "card": candidate,
+                "bin": reject_destination, "sorting_mode": sorting_mode,
+            }
+            if not review_scan_id:
+                self.log_status(f"Review was not saved for {name}; card held", error=True)
+                return
+            if reject_destination != "RejectCard":
+                self.log_status(f"Review saved for {name}, but no reject-bin route was authorized; card held", error=True)
+                return
+            if not self._sort_cycle_allowed_for_camera():
+                self.log_status("Reject cancelled: machine no longer started", error=True)
+                return
+            if not self._arduino_connected():
                 try:
-                    plugin_info = self.recognition_plugin.recognize(frame, card_approx, self.scanner)
-                except Exception as e:
-                    self.log_status(f"Recognition plugin error: {e}", error=True)
-                    self.log_error('E305', str(e))
-
-            card_info = self.scanner._process_card_from_contour(frame, card_approx)
-            reject_reason = getattr(self.scanner, 'last_identification_reject_reason', None)
-            if card_info and plugin_info:
-                if not isinstance(plugin_info, dict):
-                    reject_reason = 'recognition_plugin_invalid_response'
-                    card_info = None
-                else:
-                    # A disagreement means we do not know which product is right.
-                    # Do NOT write inventory/history or command a normal tray.
-                    expected_id = str(card_info.get('product_id') or '')
-                    plugin_id = str(plugin_info.get('product_id') or plugin_info.get('UniqueID') or '')
-                    expected_set = str(card_info.get('set') or '').upper()
-                    plugin_set = str(plugin_info.get('set') or plugin_info.get('set_code') or '').upper()
-                    if not plugin_id or plugin_id != expected_id or (plugin_set and plugin_set != expected_set):
-                        reject_reason = 'recognition_plugin_disagrees'
-                        card_info = None
-
-            if not card_info:
-                if not self._sort_cycle_allowed_for_camera():
-                    self.log_status("Discarded rejected recognition: sorter paused")
-                    return
-                reason = reject_reason or 'Identification inconclusive'
-                self.detection_info = {'status': 'reject', 'message': reason, 'bin': 'RejectCard'}
-                self.log_status(f"⊗ Card sent to reject: {reason}", error=True)
-                if self._arduino_connected() and self._sort_cycle_allowed_for_camera():
-                    self._send_arduino("RejectCard")
+                    plugin.report_sort_result(request_id, False, "Arduino disconnected before reject")
+                except Exception as exc:
+                    self.log_error("E305", str(exc))
+                self.log_status(f"Review saved for {name}; Arduino disconnected, card held", error=True)
                 return
 
-            # Attach scan image path + backend to card_info for persistence
+            response = self._send_arduino(reject_destination)
+            completed = bool(response and not str(response).startswith("Error,"))
             try:
-                if scan_image_path and os.path.exists(scan_image_path):
-                    # If filename lacks product id, rename now that we know it
-                    pid = str(card_info.get('product_id') or card_info.get('UniqueID') or '').strip()
-                    if pid and ('scan_' in os.path.basename(scan_image_path)) and (pid not in os.path.basename(scan_image_path)):
-                        try:
-                            base = os.path.dirname(scan_image_path)
-                            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-                            new_path = os.path.join(base, f"scan_{ts}_{pid}.jpg")
-                            # Avoid overwrite
-                            if os.path.exists(new_path):
-                                new_path = os.path.join(base, f"scan_{ts}_{pid}_{int(time.time()*1000)}.jpg")
-                            os.replace(scan_image_path, new_path)
-                            scan_image_path = new_path
-                        except Exception:
-                            pass
+                plugin.report_sort_result(request_id, completed, str(response or "RejectCard not acknowledged"))
+            except Exception as exc:
+                self.log_status("Reject movement completed; VPS could not record the result", error=True)
+                self.log_error("E305", str(exc))
+            if completed:
+                self.log_status(f"Review saved for {name}; sent to RejectCard; continuing")
+            else:
+                self.log_status(f"Review saved for {name}; reject movement unconfirmed: {response or 'no Arduino acknowledgement'}", error=True)
+            return
 
-                    card_info['scan_image_path'] = scan_image_path
-                    # Store which backend is active
-                    try:
-                        backend = self.vector_backend.get() if hasattr(self, 'vector_backend') else None
-                    except Exception:
-                        backend = None
-                    if backend == 'PHASH_RGB':
-                        card_info['scan_backend'] = 'pHash (RGB)'
-                    elif backend == 'PHASH_GRAY':
-                        card_info['scan_backend'] = 'pHash (Grayscale)'
-            except Exception:
-                pass
-            
-            # After OCR/pHash finishes, recheck that STOP or LOAD hasn't
-            # invalidated this card. check_inventory() has write side effects.
-            if not self._sort_cycle_allowed_for_camera():
-                self.log_status("Discarding stale recognition; sorter paused")
-                return
-            if self.scanner.track_inventory:
-                card_info = self.scanner.check_inventory(card_info)
-                if card_info == "RejectCard":
-                    if not self._sort_cycle_allowed_for_camera():
-                        self.log_status("Discarded inventory rejection: sorter paused")
-                        return
-                    self.detection_info = {'status': 'reject', 'message': 'In inventory', 'bin': 'RejectCard'}
-                    self.log_status("⊗ Already in inventory")
-                    if self._arduino_connected() and self._sort_cycle_allowed_for_camera():
-                        self._send_arduino("RejectCard")
-                    return
-            
-            sorting_mode = self.sorting_var.get()
+        card_info = dict(decision["candidate"])
+        card_info["game"] = "Magic: The Gathering"
+        bin_result = decision["destination"]
+        request_id = decision["request_id"]
+        if decision.get("sort_mode") != sorting_mode:
+            self.log_status("Server returned a different sort mode; card held", error=True)
+            return
+        self.detection_info = {
+            "status": "success", "card": card_info, "bin": bin_result,
+            "sorting_mode": sorting_mode, "server_authority": True,
+        }
+        self.log_status(
+            f"✓ {card_info['name']} [{card_info['set'].upper()} #{card_info['collector_number']}] "
+            f"→ {bin_result} (server)"
+        )
+
+        if not self._sort_cycle_allowed_for_camera():
+            self.log_status("Sort cancelled: machine no longer started")
+            return
+        if not self._arduino_connected():
             try:
-                threshold = float(self.threshold_var.get())
-            except:
-                threshold = 1000000
-            
-            bin_result = self.scanner.get_bin_number(card_info, sorting_mode, threshold)
-            
-            self.detection_info = {'status': 'success', 'card': card_info, 'bin': bin_result, 'sorting_mode': sorting_mode}
-            
-            name = card_info.get('name', 'Unknown')
-            game = card_info.get('game', 'Unknown')
-            confidence = card_info.get('confidence', 0)
-            price = card_info.get('market_price')
-            
-            self.log_status(f"✓ {name} ({game}) {confidence:.1f}% → {bin_result}")
-            
-            # Even when an image was recognized, STOP/LOAD may have happened
-            # while computing bins. Never send a tray command in that state.
-            if not self._sort_cycle_allowed_for_camera():
-                self.log_status("Sort cancelled: machine no longer started")
-                return
+                plugin.report_sort_result(request_id, False, "Arduino disconnected")
+            except Exception as exc:
+                self.log_error("E305", str(exc))
+            self.log_status("Server authorized route, but sorter mechanics are disconnected", error=True)
+            return
 
-            if self._arduino_connected():
-                response = self._send_arduino(bin_result)
-                if not response or str(response).startswith("Error,"):
-                    self.log_status(f"Sort command not accepted: {response}", error=True)
-                    if response:
-                        self._handle_arduino_response(response, bin_result)
-                    return
-            # Successful hardware sort (or offline-only recognition):
-            self._add_to_history(card_info, bin_result, sorting_mode)
-        
-        except Exception as e:
-            self.log_error('E304', str(e))
-    
+        # Firmware requires the Sort,<value> envelope for ordinary bins;
+        # raw bin labels are not recognized as sort commands.
+        response = self._send_arduino(f"Sort,{bin_result}")
+        if not response or str(response).startswith("Error,"):
+            try:
+                plugin.report_sort_result(request_id, False, str(response or "No Arduino acknowledgement"))
+            except Exception as exc:
+                self.log_error("E305", str(exc))
+            self.log_status(f"Sort command not accepted: {response}", error=True)
+            if response:
+                self._handle_arduino_response(response, bin_result)
+            return
+
+        try:
+            plugin.report_sort_result(request_id, True, str(response))
+        except Exception as exc:
+            self.log_status("Card moved; server could not record the mechanical result", error=True)
+            self.log_error("E305", str(exc))
+
     def _draw_detection_info(self, frame, info):
         """Draw info on frame"""
         # Defensive: `info` may be None or may not contain all expected keys.
@@ -3379,31 +3628,12 @@ class ScannerGUI:
             y += 30
             cv2.putText(frame, f"Game: {card.get('game', 'Unknown')}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             y += 30
-            try:
-                conf = float(card.get('confidence', 0))
-            except Exception:
-                conf = 0.0
-            cv2.putText(frame, f"Confidence: {conf:.1f}%", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            identity = f"Printing: {card.get('set', '?')} #{card.get('collector_number', '?')}"
+            cv2.putText(frame, identity, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             y += 30
-            try:
-                phash_conf = float(card.get('phash_confidence', 0))
-            except Exception:
-                phash_conf = 0.0
-            cv2.putText(frame, f"pHash: {phash_conf:.1f}%", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
+            finish = card.get('finish') or 'finish unresolved'
+            cv2.putText(frame, f"Finish: {finish}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
             y += 30
-            try:
-                mser_score = float(card.get('mser_score', 0)) * 100.0
-            except Exception:
-                mser_score = 0.0
-            cv2.putText(frame, f"MSER: {mser_score:.1f}%", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
-            y += 30
-            if card.get('market_price') is not None:
-                try:
-                    price = float(card.get('market_price'))
-                    cv2.putText(frame, f"Price: ${price:.2f}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                    y += 30
-                except Exception:
-                    pass
             if bin_val is not None:
                 cv2.putText(frame, f"BIN: {bin_val}", (10, y + 20), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
         else:

@@ -337,6 +337,8 @@ class OptimizedCardScanner:
             return "OK,Motor=", False
         if command.startswith("SetParam,"):
             return "OK,Param=", False
+        if command.startswith("SetLight,"):
+            return "OK,Light=", False
         # Legacy calibration and sort cycles emit only the trailing READY.
         return "Arduino is ready", True
 
@@ -368,7 +370,7 @@ class OptimizedCardScanner:
                 except Exception:
                     pass
 
-                self.ser.write(send_str.encode('utf-8'))
+                self.ser.write((send_str + '\n').encode('utf-8'))
                 self.ser.flush()
                 print(f"[->] Sent to Arduino: {send_str}")
 
@@ -381,6 +383,14 @@ class OptimizedCardScanner:
                     print(f"[<-] Arduino: {response}")
                 else:
                     print(_elog('E406', f'{send_str}: no matching reply in {timeout:.0f}s'))
+                if send_str.startswith(("Sort,", "tray")) or send_str == "RejectCard":
+                    try:
+                        log_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "MossCardSorter"
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        with (log_dir / "pickup_diagnostics.log").open("a", encoding="utf-8") as log_file:
+                            log_file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} command={send_str},result={response or 'TIMEOUT: no matching acknowledgement'}\n")
+                    except Exception as log_error:
+                        print(f"[pickup-log] Could not persist result: {log_error}", flush=True)
                 return response or None
         except Exception as e:
             print(_elog('E405', str(e)))
@@ -394,7 +404,7 @@ class OptimizedCardScanner:
         """
         try:
             if self.ser and self.ser.is_open:
-                self.ser.write(b"StopMachine")
+                self.ser.write(b"\x18")
                 self.ser.flush()
                 return True
         except Exception as e:
@@ -410,6 +420,7 @@ class OptimizedCardScanner:
         start_b, end_b = bytes([self.start_marker]), bytes([self.end_marker])
         chars = []
         started = False
+        pickup_diagnostics = []
         while time.monotonic() < deadline:
             b = self.ser.read(1)
             if not b:
@@ -432,10 +443,26 @@ class OptimizedCardScanner:
             chars = []
             if not message:
                 continue
+            if message.startswith("Info,Tray,"):
+                print(f"[<-] Arduino: {message}", flush=True)
+                if message.startswith("Info,Tray,"):
+                    diagnostic = message.split("Info,Tray,", 1)[1]
+                    pickup_diagnostics.append(diagnostic)
+                    try:
+                        log_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "MossCardSorter"
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        with (log_dir / "pickup_diagnostics.log").open("a", encoding="utf-8") as log_file:
+                            log_file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {diagnostic}\n")
+                    except Exception as log_error:
+                        print(f"[pickup-log] Could not persist telemetry: {log_error}", flush=True)
             if message.startswith("Error,"):
+                if pickup_diagnostics:
+                    return message + "|PickupDiag:" + "; ".join(pickup_diagnostics)
                 return message
             if message == "Arduino is ready":
                 if accept_ready:
+                    if pickup_diagnostics:
+                        return message + "|PickupDiag:" + "; ".join(pickup_diagnostics)
                     return message
                 continue
             if expected_prefix is None or message.startswith(expected_prefix):
@@ -1516,7 +1543,47 @@ class OptimizedCardScanner:
                     if area > 10000 and area > max_area:
                         max_area = area
                         best_contour = approx
-            return best_contour
+            if best_contour is not None:
+                return best_contour
+
+            # Low-resolution USB capture fallback. The current UC60 camera
+            # produces 160x120 frames: a full card occupies ~9,400 pixels,
+            # so the old fixed 10,000-pixel cut-off can never accept it.
+            # Require card-like geometry; do not relax printing-ID safety.
+            height, width = gray.shape[:2]
+            if height < 64 or width < 64:
+                return None
+            foreground = cv2.adaptiveThreshold(
+                cv2.GaussianBlur(gray, (5, 5), 0), 255,
+                cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                cv2.THRESH_BINARY_INV, 11, 5)
+            shapes, _ = cv2.findContours(
+                foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            min_area = max(1200.0, width * height * 0.18)
+            max_allowed_area = width * height * 0.80
+            candidate, candidate_area = None, 0.0
+            for contour in shapes:
+                perimeter = cv2.arcLength(contour, True)
+                approx = cv2.approxPolyDP(contour, 0.035 * perimeter, True)
+                if len(approx) != 4 or not cv2.isContourConvex(approx):
+                    continue
+                area = cv2.contourArea(approx)
+                if not min_area <= area <= max_allowed_area:
+                    continue
+                (center_x, center_y), (rect_w, rect_h), _ = cv2.minAreaRect(approx)
+                if rect_w <= 0 or rect_h <= 0:
+                    continue
+                aspect = min(rect_w, rect_h) / max(rect_w, rect_h)
+                if not 0.60 <= aspect <= 0.86:
+                    continue
+                if area / (rect_w * rect_h) < 0.70:
+                    continue
+                if not (0.15 * width <= center_x <= 0.85 * width and
+                        0.15 * height <= center_y <= 0.85 * height):
+                    continue
+                if area > candidate_area:
+                    candidate, candidate_area = approx, area
+            return candidate
         except Exception:
             return None
         return None

@@ -24,7 +24,9 @@
 #define EC_LOADING_POSITION   "E515"
 #define EC_Z_TRAVEL_HEIGHT     "E516"
 #define EC_LOADING_SEEK_FAIL    "E517"
-#define FIRMWARE_ID             "MOSS-ENDSTOP-PARK-6"
+#define EC_TRAY_X_LIMIT          "E518"
+#define EC_CYCLE_STOPPED          "E519"
+#define FIRMWARE_ID             "MOSS-8FF1A0F4039EDA6D"
 
 #define REPORT_ERROR(code, msg) \
   do { \
@@ -40,10 +42,11 @@ enum Pins {
     Xdir = 55, Ydir = 61, Zdir = 48, E0dir = 28, E1dir = 34
 };
 
+const byte DEFAULT_LIGHT_BRIGHTNESS = 100; // 0..255 PWM on RAMPS D8
+
 Adafruit_VL6180X vl = Adafruit_VL6180X();
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
-boolean newData = false, readInProgress = false, newDataFromPC = false;
 boolean atHomePosition = false;
 boolean machineStarted = false;
 boolean loadingParked = false;           // Xmax/Ymin switches asserted, Z fully raised
@@ -51,15 +54,13 @@ boolean loadingReturnReady = false;      // Returned to calibrated pickup/home
 boolean loadingMotionActive = false;     // STOP responsive during parking
 boolean loadingRecoveryRequired = false; // interrupted move -> empty hopper and HOME
 boolean abortRequested = false;
-boolean vacuumCarryActive = false;
-unsigned long vacuumCarryCycleStart = 0;
-byte bytesRecvd = 0, PickupRetry;
-const byte numChars = 64, buffSize = 40;
-const char startMarker = '<', endMarker = '>';
-char inputBuffer[buffSize], messageFromPC[buffSize] = { 0 }, receivedChars[numChars];
-
-float timeoutcount = 0;
-const float timeout = 10;
+byte PickupRetry;
+long pickupRangeMmLast = -1, pickupStepsLast = 0, pickupCheckMmLast = -1;
+const byte STOP_BYTE = 0x18;
+const byte COMMAND_CAPACITY = 96;
+char commandBuffer[COMMAND_CAPACITY];
+byte commandLength = 0;
+bool discardCommand = false;
 
 const char* MatchingValues[] = {"RejectCard", "tray1", "tray7", "tray14", "tray18","tray25", "tray26", "tray27", "tray28", "tray29", "tray30", "tray31", "tray32"};
 const int loopStart[] = {33, 1, 7, 14, 18, 25, 26, 27, 28, 29, 30, 31, 32};
@@ -75,17 +76,20 @@ uint8_t range[6];
 
 byte X_ENDSTOP_MIN, Y_ENDSTOP_MIN, Z_ENDSTOP_MIN, X_ENDSTOP_MAX, Y_ENDSTOP_MAX, Z_ENDSTOP_MAX;
 long zPositionSteps = 0;
-const long Z_SOFT_MAX_STEPS = 95935L;
-const long Z_MANUAL_CAL_MAX_STEPS = 103000L;  // Manual calibration only; auto sorting remains constrained above.
+const long Z_SOFT_MAX_STEPS = 155000L;  // Automatic sorting travel cap.
+const long Z_MANUAL_CAL_MAX_STEPS = 155000L;  // Manual calibration maximum; keep manual jogs supervised.
 const short PICKUP_CONTACT_MM = 5;
 const long PICKUP_COMPRESSION_STEPS = 2805L;  // ~3.0 mm extra cup compression at Zcal 935.
-const long CARRY_CLEARANCE_STEPS = 6000L;     // Return from the sensing height to the pickup-cycle Z=0 travel height.
+// Positive Z is downward from the fixed camera/home plane.
+const long CARRY_DEPTH_STEPS = 28050L;  // 30 mm at calibrated Zcal=935.
+const long MIN_EMPTY_CARRY_RANGE_MM = 30L; // Keep empty stack well separated from a held card.
+const long CARRY_PICKUP_VERIFY_MM = 15L;  // Held-card verification at the lower plane.
 const byte MAX_PICKUP_ATTEMPTS = 3;
+// Vacuum1 establishes the seal, then remains off during the carry; the check valve holds vacuum.
 const unsigned short PICKUP_VACUUM_PULSE_MS = 1000;
-const unsigned short VACUUM_CARRY_PULSE_ON_MS = 1000;
-const unsigned short VACUUM_CARRY_PULSE_GAP_MS = 1500;
-const unsigned short VACUUM_CARRY_CYCLE_MS = VACUUM_CARRY_PULSE_ON_MS + VACUUM_CARRY_PULSE_GAP_MS;
-const unsigned short DROP_SETTLE_MS = 2500;
+// Vacuum2 gives a short positive-pressure pulse at the bin; tune after the first controlled test.
+const unsigned short VACUUM_BLOWOFF_PULSE_MS = 300;
+const unsigned short DROP_SETTLE_MS = 500;
 
 short initial_pickup_distance = 6000;
 short Xcal = 350, Ycal = 475, Zcal = 935;
@@ -97,6 +101,10 @@ const long PICKUP_Z_FROM_LIMIT_STEPS = 3000L;
 const unsigned long LOADING_Z_SEEK_TIMEOUT_MS = 60000UL;
 const unsigned long LOADING_XY_SEEK_TIMEOUT_MS = 15000UL;
 const byte ENDSTOP_TRIGGERED = LOW;
+const unsigned short TRAY_X_MIN_PULSE_DELAY_US = 700;
+const short REJECT_TRAY = 33;
+const short REJECT_X_INSET_STEPS = 24;
+const short REJECT_Y_INSET_STEPS = 24;
 
 void setup() {
   byte pins[] = { Xstep, Ystep, Zstep, E0step, E1step, Xdir, Ydir, Zdir, E0dir, E1dir, Xenable, Yenable, Zenable, E0enable, E1enable, Vacuum1, Vacuum2, Lights};
@@ -114,10 +122,15 @@ void setup() {
   digitalWrite(E1enable, LOW);
   digitalWrite(Vacuum1, LOW);
   digitalWrite(Vacuum2, LOW);
-  digitalWrite(Lights, HIGH);
+  TCCR4B = (TCCR4B & 0b11111000) | 0x01; // Timer4 /1: ~31 kHz PWM on D8
+  analogWrite(Lights, DEFAULT_LIGHT_BRIGHTNESS);
 
   Serial.begin(9600);
-  Serial.setTimeout(100);
+  Wire.begin();
+  Wire.setWireTimeout(25000UL, true); // Do not wait forever for an I2C transaction.
+  lcd.init();
+  lcd.backlight();
+  Wire.setWireTimeout(25000UL, true);
   digitalWrite(13, HIGH);
   while (!Serial) { delay(10); }
   Serial.println("Adafruit VL6180x test!");
@@ -133,139 +146,88 @@ void setup() {
 }
 
 void loop() {
-  uint8_t status = vl.readRangeStatus();
-  if (AssignedTrayValue[34] != "OverflowTray") {AssignedTrayValue[34] = "OverflowTray";}
-  if (AssignedTrayValue[33] != "RejectCard") {AssignedTrayValue[33] = "RejectCard";}
+  if (AssignedTrayValue[34] != "OverflowTray") AssignedTrayValue[34] = "OverflowTray";
+  if (AssignedTrayValue[33] != "RejectCard") AssignedTrayValue[33] = "RejectCard";
 
-  if (status == VL6180X_ERROR_NONE) {
-    ReadRange(1);
-    Serial.print("Range: ");
-    Serial.println((range[0] + range[1]) / 2);
-  } else {
-    PrintLCD("ToF: No range", " ");
-  }
-
-  switch (status) {
-    case VL6180X_ERROR_SYSERR_1 ... VL6180X_ERROR_SYSERR_5:
-      REPORT_ERROR(EC_TOF_SYS_ERR, "System error"); break;
-    case VL6180X_ERROR_ECEFAIL:
-      REPORT_ERROR(EC_TOF_ECE, "ECE failure"); break;
-    case VL6180X_ERROR_NOCONVERGE:
-      REPORT_ERROR(EC_TOF_NO_CONVERGE, "No convergence"); break;
-    case VL6180X_ERROR_RANGEIGNORE:
-      Serial.println("<Info,E504,Ignoring range>"); break;
-    case VL6180X_ERROR_SNR:
-      REPORT_ERROR(EC_TOF_SYS_ERR, "Signal/Noise err"); break;
-    case VL6180X_ERROR_RAWUFLOW:
-      REPORT_ERROR(EC_TOF_SYS_ERR, "Raw underflow"); break;
-    case VL6180X_ERROR_RAWOFLOW:
-      REPORT_ERROR(EC_TOF_SYS_ERR, "Raw overflow"); break;
-    case VL6180X_ERROR_RANGEUFLOW:
-      REPORT_ERROR(EC_TOF_SYS_ERR, "Range underflow"); break;
-    case VL6180X_ERROR_RANGEOFLOW:
-      REPORT_ERROR(EC_TOF_SYS_ERR, "Range overflow"); break;
-    default: break;
-  }
-
-  lcd.init();
-  lcd.backlight();
-  lcd.setCursor(0, 0);
-  ReadEndstops();
-  PrintLCD("Ready", " ");
-
-  Tempval1 = Serial.readString();
-  delay(10);
-  Tempval1.trim();
-  if (Tempval1 != "") {
+  // No unsolicited range measurement or LCD reinitialization while idle.
+  // Range measurements are made only when a command actually needs them.
+  if (readCommand()) {
+    if (pollStopByte(false)) return;
     PrintLCD("Received: ", Tempval1);
-    ReadRange(1);
+    if (pollStopByte(false)) return;
     DetermineAction();
-    Serial.println("<Arduino is ready>");
-    timeoutcount = 0;
+    Serial.println(F("<Arduino is ready>"));
+    Tempval1 = "";
   }
-
-  Tempval1 = "";
-  messageFromPC == "";
-  bytesRecvd == 0;
-  newData = false;
-  readInProgress = false;
-  newDataFromPC = false;
 }
 
-void getDataFromPC() {
-  if (Serial.available() > 0) {
-    char x = Serial.read();
-    if (x == endMarker) {
-      readInProgress = false;
-      newDataFromPC = true;
-      inputBuffer[bytesRecvd] = 0;
-      parseData();
+void applySerialStop() {
+  const bool interrupted = loadingMotionActive || (!atHomePosition && !loadingParked);
+  while (Serial.available()) Serial.read();
+  commandLength = 0;
+  discardCommand = false;
+  if (interrupted) {
+    atHomePosition = false;
+    loadingParked = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+  }
+  StopMachine();
+  // Notify the PC before any display access.
+  if (interrupted) Serial.println(F("<Error,E519,Cycle stopped>"));
+  Serial.println(F("<OK,MachineStopped>"));
+  PrintLCD("STOPPED", "Cycle aborted");
+}
+
+bool pollStopByte(bool discardOrdinaryData) {
+  if (!discardOrdinaryData && Serial.peek() != STOP_BYTE) return false;
+  while (Serial.available()) {
+    if (Serial.read() == STOP_BYTE) {
+      applySerialStop();
+      return true;
     }
-    if (readInProgress) {
-      inputBuffer[bytesRecvd] = x;
-      bytesRecvd++;
-      if (bytesRecvd == buffSize) {
-        bytesRecvd = buffSize - 1;
-        REPORT_ERROR(EC_BUF_OVERFLOW, "Cmd truncated");
+  }
+  return false;
+}
+
+bool readCommand() {
+  while (Serial.available()) {
+    const byte incoming = Serial.read();
+    if (incoming == STOP_BYTE) {
+      applySerialStop();
+      return false;
+    } else if (incoming == '\n') {
+      if (discardCommand) {
+        REPORT_ERROR(EC_BUF_OVERFLOW, "Command too long");
+      } else if (commandLength) {
+        commandBuffer[commandLength] = '\0';
+        Tempval1 = commandBuffer;
+        Tempval1.trim();
+        commandLength = 0;
+        if (Tempval1.length()) return true;
       }
-    }
-    if (x == startMarker) {
-      bytesRecvd = 0;
-      readInProgress = true;
+      commandLength = 0;
+      discardCommand = false;
+    } else if (incoming != '\r' && !discardCommand) {
+      if (commandLength < COMMAND_CAPACITY - 1) commandBuffer[commandLength++] = incoming;
+      else discardCommand = true;
     }
   }
+  return false;
 }
 
-void parseData() {
-  char* strtokIndx;
-  strtokIndx = strtok(inputBuffer, ",");
-  strcpy(messageFromPC, strtokIndx);
-  strtokIndx = strtok(NULL, ",");
-  strtokIndx = strtok(NULL, ",");
-}
-
-void startVacuumCarryPulse() {
-  vacuumCarryActive = true;
-  vacuumCarryCycleStart = millis();
-  digitalWrite(Vacuum1, HIGH);
-}
-
-void stopVacuumCarryPulse() {
-  vacuumCarryActive = false;
+void stopVacuum1() {
   digitalWrite(Vacuum1, LOW);
 }
 
-void updateVacuumCarryPulse() {
-  if (!vacuumCarryActive) return;
-
-  unsigned long phase = (millis() - vacuumCarryCycleStart) % VACUUM_CARRY_CYCLE_MS;
-  digitalWrite(Vacuum1, (phase < VACUUM_CARRY_PULSE_ON_MS) ? HIGH : LOW);
-}
-
 boolean checkEmergencyStop() {
-  if (abortRequested) return true;
-  if ((!machineStarted && !loadingMotionActive) || Serial.available() <= 0) return false;
-
-  String incoming = Serial.readString();
-  incoming.trim();
-  if (incoming == "StopMachine") {
-    abortRequested = true;
-    machineStarted = false;
-    if (loadingMotionActive) loadingRecoveryRequired = true;
-    stopVacuumCarryPulse();
-    digitalWrite(Vacuum2, LOW);
-    Serial.println("<OK,MachineStopped>");
-    PrintLCD("STOPPED", "Cycle aborted");
-    return true;
-  }
-
-  return false;
+  return abortRequested || pollStopByte(true);
 }
 
 boolean delayWithStop(unsigned long waitMs) {
   unsigned long startedAt = millis();
   while (millis() - startedAt < waitMs) {
-    updateVacuumCarryPulse();
+
     if (abortRequested) return false;
     if (machineStarted && checkEmergencyStop()) return false;
     delay(10);
@@ -273,62 +235,91 @@ boolean delayWithStop(unsigned long waitMs) {
   return true;
 }
 
-// Release the card over the selected tray at full travel height (Z=0).
-// Pickup already restored Z to 0 BEFORE traveling in X/Y. Never make an
-// extra descent/ascent at the destination; preserve the established vacuum
-// shutoff, short driver pulse, and card-settling timings.
+// Release the card over the selected tray at the fixed lower carry plane.
+// No extra Z movement at the destination; release uses Vacuum2 blow-off.
 boolean releaseCardAtTravelHeight() {
   if (abortRequested || !machineStarted) return false;
-  if (zPositionSteps != 0) {
-    StopMachine(); // Fail closed: XY/Z alignment is not known to be safe.
-    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Z not raised");
+  if (zPositionSteps != CARRY_DEPTH_STEPS) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Z not at carry plane");
     return false;
   }
 
-  // Vacuum2 remains unused by the automatic sort cycle.
-  // Keep all stepper drivers energized while the vacuum releases. Briefly
-  // disabling the gantry at an outer tray can let an axis lose position.
-  stopVacuumCarryPulse();
+  // Keep the gantry energized while releasing; disabling it can lose position.
+  stopVacuum1();
+  digitalWrite(Vacuum2, LOW);
   if (!delayWithStop(100)) return false;
+
+  // Pump2 exhaust provides a brief blow-off pulse through the existing line.
+  digitalWrite(Vacuum2, HIGH);
+  boolean blowoffComplete = delayWithStop(VACUUM_BLOWOFF_PULSE_MS);
+  digitalWrite(Vacuum2, LOW);
+  if (!blowoffComplete) return false;
 
   return delayWithStop(DROP_SETTLE_MS);
 }
 
-boolean pick(long steps) {
+boolean pick(long steps, long liftSteps) {
   PickupRetry = 0;
   while (PickupRetry < MAX_PICKUP_ATTEMPTS) {
-    Move1(0, steps, zspeed);
+    Move1(0, steps, zspeed, false);
     if (abortRequested) return false;
 
-    // Establish the seal, then use a low-duty keep-alive pulse while the
-    // card is being lifted and carried. This compensates for a slow leak
-    // without requiring Vacuum1 to run continuously for the whole cycle.
+    // Pull vacuum for the seal interval. The check valve maintains grip while
+    // Vacuum1 stays off during lift, carry, and release.
     digitalWrite(Vacuum1, HIGH);
     if (!delayWithStop(PICKUP_VACUUM_PULSE_MS)) {
-      digitalWrite(Vacuum1, LOW);
+      stopVacuum1();
       return false;
     }
-    startVacuumCarryPulse();
+    stopVacuum1();
 
-    Move1(1, steps, zespeed);
+    Move1(1, liftSteps, zespeed, false);
     if (abortRequested) {
-      stopVacuumCarryPulse();
+      stopVacuum1();
+      return false;
+    }
+    if (zPositionSteps != CARRY_DEPTH_STEPS) {
+      atHomePosition = false;
+      loadingRecoveryRequired = true;
+      StopMachine();
+      REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Pickup lift position invalid");
       return false;
     }
 
-    ReadRange(3);
-    if (((range[2] + range[3]) / 2) <= pickup_threshold) {
+    if (!ReadRange(3)) return false;
+    pickupCheckMmLast = ((long)range[2] + (long)range[3]) / 2L;
+    Serial.println("<Info,Tray,pickupAttempt=" + String(PickupRetry + 1) +
+                   ",pickupCheckMm=" + String(pickupCheckMmLast) +
+                   ",pickupThreshold=" + String(pickup_threshold) +
+                   ",pickupSteps=" + String(pickupStepsLast) + ">");
+    if (pickupCheckMmLast <= pickup_threshold &&
+        range[2] > 0 && range[3] > 0 &&
+        range[2] <= CARRY_PICKUP_VERIFY_MM && range[3] <= CARRY_PICKUP_VERIFY_MM) {
       return true;
     }
 
-    stopVacuumCarryPulse();
+    stopVacuum1();
+    // Return the EMPTY head to the original sensing plane before retrying.
+    Move1(1, CARRY_DEPTH_STEPS - (long)initial_pickup_distance, zespeed, false);
+    if (abortRequested) return false;
+    if (zPositionSteps != initial_pickup_distance) {
+      atHomePosition = false;
+      loadingRecoveryRequired = true;
+      StopMachine();
+      REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Retry Z position invalid");
+      return false;
+    }
     PickupRetry++;
     if (PickupRetry < MAX_PICKUP_ATTEMPTS) {
       if (!delayWithStop(150)) return false;
     }
   }
 
-  stopVacuumCarryPulse();
+  stopVacuum1();
   digitalWrite(Vacuum2, LOW);
   machineStarted = false;
   REPORT_ERROR(EC_PICKUP_RETRY, "3 retries failed");
@@ -352,7 +343,7 @@ void homingFailure(const char* reason, const char* code) {
   loadingReturnReady = false;
   loadingRecoveryRequired = true;
   atHomePosition = false;
-  stopVacuumCarryPulse();
+  stopVacuum1();
   digitalWrite(Vacuum2, LOW);
   REPORT_ERROR(code, reason);
   PrintLCD("HOME FAILED", reason);
@@ -369,7 +360,7 @@ void Homemachine() {
   if (Z_ENDSTOP_MIN == 1) {
     unsigned long t0 = millis();
     while (Z_ENDSTOP_MIN == 1) {
-      Move1(1, 3, zespeed);
+      Move1(1, 3, zespeed, true);
       Z_ENDSTOP_MIN = digitalRead(Zmin);
       if (abortRequested) { homingFailure("Z interrupted", EC_LOADING_SEEK_FAIL); return; }
       if (millis() - t0 > 60000UL) {
@@ -409,14 +400,18 @@ void Homemachine() {
     delay(200);
   }
 
-  Move1(0, PICKUP_Z_FROM_LIMIT_STEPS, zspeed);
-  if (abortRequested) { homingFailure("Z interrupted", EC_LOADING_SEEK_FAIL); return; }
-  delay(200);
+  // Establish the physical Z reference, keep full clearance for XY homing,
+  // then descend to the normal camera/travel plane only over the pickup.
+  zPositionSteps = -PICKUP_Z_FROM_LIMIT_STEPS;
   if (!moveFromEndstopsToPickupXY()) {
     homingFailure("XY interrupted", EC_LOADING_SEEK_FAIL); return;
   }
   delay(200);
-  zPositionSteps = 0;
+  Move1(0, PICKUP_Z_FROM_LIMIT_STEPS, zspeed, false);
+  if (abortRequested || zPositionSteps != 0) {
+    homingFailure("Z return fail", EC_LOADING_SEEK_FAIL); return;
+  }
+  delay(200);
   loadingMotionActive = false;
   abortRequested = false;
   atHomePosition = true;
@@ -432,7 +427,7 @@ void loadingSeekFailure(const char* reason) {
   loadingReturnReady = false;
   loadingRecoveryRequired = true;
   atHomePosition = false;
-  stopVacuumCarryPulse();
+  stopVacuum1();
   digitalWrite(Vacuum2, LOW);
   REPORT_ERROR(EC_LOADING_SEEK_FAIL, reason);
   PrintLCD("LOAD FAILED", reason);
@@ -458,7 +453,7 @@ void ParkForLoading() {
   }
   abortRequested = false;
   loadingMotionActive = true;
-  stopVacuumCarryPulse();
+  stopVacuum1();
   digitalWrite(Vacuum2, LOW);
   MotorsOnOff(0);
   atHomePosition = false;
@@ -471,7 +466,7 @@ void ParkForLoading() {
     if (zMoved >= PICKUP_Z_FROM_LIMIT_STEPS + 750L) {
       loadingSeekFailure("Z limit not reached"); return;
     }
-    Move1(1, 3, zespeed);  // Z UP ONLY
+    Move1(1, 3, zespeed, true);  // Z UP ONLY
     zMoved += 3;
     if (abortRequested) { loadingSeekFailure("Z interrupted"); return; }
     if (millis() - zStart > LOADING_Z_SEEK_TIMEOUT_MS) {
@@ -538,7 +533,7 @@ void ReturnFromLoading() {
 
   abortRequested = false;
   loadingMotionActive = true;
-  stopVacuumCarryPulse();
+  stopVacuum1();
   digitalWrite(Vacuum2, LOW);
   MotorsOnOff(0);
 
@@ -547,7 +542,7 @@ void ReturnFromLoading() {
   if (!moveFromEndstopsToPickupXY()) {
     loadingSeekFailure("XY interrupted"); return;
   }
-  Move1(0, PICKUP_Z_FROM_LIMIT_STEPS, zspeed);
+  Move1(0, PICKUP_Z_FROM_LIMIT_STEPS, zspeed, false);
   if (abortRequested || zPositionSteps != 0) {
     loadingSeekFailure("Z return fail"); return;
   }
@@ -562,9 +557,9 @@ void ReturnFromLoading() {
 void StopMachine() {
   abortRequested = true;
   machineStarted = false;
-  stopVacuumCarryPulse();
+  stopVacuum1();
   digitalWrite(Vacuum2, LOW);
-  PrintLCD("STOPPED", "Cycle aborted");
+  // No I2C calls in this safety path: callers report the fault first.
 }
 
 void ReadEndstops() {
@@ -595,6 +590,7 @@ boolean isReservedSortValue(const String &value) {
          value == "QueryParams" ||
          value == "OverflowTray" ||
          value.startsWith("SetMotor,") ||
+         value.startsWith("SetLight,") ||
          value.startsWith("SetParam,") ||
          value.startsWith("Calibrate");
 }
@@ -692,6 +688,10 @@ void DetermineAction() {
       PrintLCD("START BLOCKED", "Z not raised");
       return;
     }
+    if (digitalRead(Zmin) == ENDSTOP_TRIGGERED) {
+      stopAtUpperZLimit(false);
+      return;
+    }
     // Position already verified. Only arm sorting; do not issue motor steps.
     abortRequested = false;
     machineStarted = true;
@@ -700,8 +700,7 @@ void DetermineAction() {
     PrintLCD("Machine STARTED", "Accepting cards");
     return;
   } else if (Tempval1 == "StopMachine") {
-    StopMachine();
-    Serial.println("<OK,MachineStopped>");
+    applySerialStop();
     return;
   }
 
@@ -745,11 +744,11 @@ void DetermineAction() {
   } else if (Tempval1 == "CalibrateY1") {Move4(0,0,0,(short)manualSteps);
   } else if (Tempval1 == "CalibrateY2") {Move4(0,1,0,(short)manualSteps);
   } else if (Tempval1 == "CalibrateZ1") {Move1CalibrationDown(manualSteps,zspeed);
-  } else if (Tempval1 == "CalibrateZ2") {Move1(1,manualSteps,zespeed);
+  } else if (Tempval1 == "CalibrateZ2") {Move1(1,manualSteps,zespeed, false);
   } else if (Tempval1 == "HomeButton") {Homemachine();
 
   } else if (Tempval1 == "QuerySensors") {
-    ReadRange(1);
+    if (!ReadRange(1)) return;
     ReadEndstops();
     String response = "<Sensors,range=";
     response += String((range[0] + range[1]) / 2);
@@ -768,6 +767,25 @@ void DetermineAction() {
     response += ",started=" + String(machineStarted ? 1 : 0);
     response += ">";
     Serial.println(response);
+
+  } else if (Tempval1.startsWith("SetLight,")) {
+    if (machineStarted || loadingMotionActive) {
+      REPORT_ERROR(EC_CMD_STARTED, "Stop first");
+      return;
+    }
+    String lightText = Tempval1.substring(9);
+    lightText.trim();
+    bool validLight = lightText.length() > 0;
+    for (unsigned int i = 0; i < lightText.length(); ++i) {
+      if (lightText[i] < '0' || lightText[i] > '9') validLight = false;
+    }
+    long brightness = validLight ? lightText.toInt() : -1;
+    if (!validLight || brightness > 255) {
+      REPORT_ERROR(EC_UNKNOWN_CMD, "Light 0-255");
+      return;
+    }
+    analogWrite(Lights, (byte)brightness);
+    Serial.println("<OK,Light=" + String(brightness) + ">");
 
   } else if (Tempval1.startsWith("SetMotor,")) {
     if (loadingParked || loadingMotionActive) {
@@ -883,38 +901,73 @@ void ForLoop(byte first, byte last) {
 
 void Tray(short var) {
   atHomePosition = false;
-  Move1(0, initial_pickup_distance, zspeed);
+  Move1(0, initial_pickup_distance, zspeed, false);
   if (abortRequested) return;
-  ReadRange(1);
+  if (!ReadRange(1)) return;
 
   long pickupRangeMm = ((long)range[0] + (long)range[1]) / 2L;
   long remainingMm = pickupRangeMm - (long)PICKUP_CONTACT_MM;
   if (remainingMm < 0) remainingMm = 0;
   long pickupSteps = remainingMm * (long)Zcal;
   pickupSteps += PICKUP_COMPRESSION_STEPS;
+  pickupRangeMmLast = pickupRangeMm;
+  pickupStepsLast = pickupSteps;
+  Serial.println("<Info,Tray,pickupRangeMm=" + String(pickupRangeMmLast) +
+                 ",remainingMm=" + String(remainingMm) +
+                 ",pickupSteps=" + String(pickupStepsLast) +
+                 ",zcal=" + String(Zcal) +
+                 ",compressionSteps=" + String(PICKUP_COMPRESSION_STEPS) + ">");
 
   long remainingSafeSteps = Z_SOFT_MAX_STEPS - zPositionSteps;
   if (remainingSafeSteps < 0) remainingSafeSteps = 0;
   if (pickupSteps > remainingSafeSteps) pickupSteps = remainingSafeSteps;
 
-  if (!pick(pickupSteps)) {
+  // Preserve the original contact depth, but lift only to the lower plane.
+  // Reject a tall stack or ambiguous sensor reading instead of moving XY
+  // where the unpicked stack can be confused with a carried card.
+  const long carryOffset = CARRY_DEPTH_STEPS - (long)initial_pickup_distance;
+  if (Zcal <= 0 || carryOffset < 0 ||
+      range[0] == 0 || range[1] == 0 || range[0] == 255 || range[1] == 255 ||
+      abs((int)range[0] - (int)range[1]) > 6 ||
+      (long)min(range[0], range[1]) * (long)Zcal - carryOffset <
+          MIN_EMPTY_CARRY_RANGE_MM * (long)Zcal ||
+      pickupSteps <= carryOffset ||
+      pickupSteps < remainingMm * (long)Zcal + PICKUP_COMPRESSION_STEPS) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Carry clearance unverified");
+    return;
+  }
+  const long liftSteps = pickupSteps - carryOffset;
+  Serial.println("<Info,Tray,carryDepthSteps=" + String(CARRY_DEPTH_STEPS) +
+                 ",liftSteps=" + String(liftSteps) + ">");
+  if (!pick(pickupSteps, liftSteps)) {
     // A normal pickup failure leaves Z at the initial 6000-step pickup height.
     // Return to home height. An emergency stop, however, stops immediately.
     if (!abortRequested) {
-      Move1(1, initial_pickup_distance, zespeed);
-      zPositionSteps = 0;
+      Move1(1, initial_pickup_distance, zespeed, false);
+      if (abortRequested) return;
+      if (zPositionSteps != 0) {
+        atHomePosition = false;
+        loadingReturnReady = false;
+        loadingRecoveryRequired = true;
+        StopMachine();
+        REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Z recovery position invalid");
+        return;
+      }
       atHomePosition = true;
     }
     return;
   }
 
-  // A successful pick returns to the 6000-step sensing height. Raise the
-  // remaining 6000 steps back to the pickup-cycle Z=0 travel height before
-  // any X/Y movement. This keeps every carry move at the same known height.
-  Move1(1, CARRY_CLEARANCE_STEPS, zespeed);
+  // Successful pickup has already raised to the verified fixed carry plane.
   if (abortRequested) return;
-  // XY must never travel with the head below the raised Z=0 position.
-  if (zPositionSteps != 0) {
+  if (zPositionSteps != CARRY_DEPTH_STEPS) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
     StopMachine();
     REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Z before XY");
     return;
@@ -946,51 +999,105 @@ void Tray(short var) {
     }
   }
 
-  int absX = abs(Xcal * x);
-  int absY = abs(Ycal * y);
-  int moveToDirectionX = (x >= 0) ? 1 : 0;
-  int moveToDirectionY = (y >= 0) ? 0 : 1;
+  // Course correction is a destination trim. Include it in the outbound
+  // target so the exact inverse return restores the pickup origin every cycle.
+  int targetX = Xcal * x + XCourseCorrection;
+  int targetY = Ycal * y + YCourseCorrection;
+  if (var == REJECT_TRAY) {
+    // Trim the back-right drop only. The same adjusted distance is used
+    // for both legs so the pickup position does not accumulate any offset.
+    targetX -= REJECT_X_INSET_STEPS;
+    targetY -= REJECT_Y_INSET_STEPS;
+  }
+  int absX = abs(targetX);
+  int absY = abs(targetY);
+  Serial.println("<Info,Tray,target=" + String(var) +
+                 ",xsteps=" + String(targetX) + ",ysteps=" + String(targetY) + ">");
+  int moveToDirectionX = (targetX >= 0) ? 1 : 0;
+  int moveToDirectionY = (targetY >= 0) ? 0 : 1;
 
   // Move to the tray one axis at a time at the current travel speed. The
   // reject-bin test showed that driving both XY motor pairs simultaneously at
   // the faster setting could miss steps, stop between bins, and then make the
   // full return overshoot the pickup origin.
   if (absX > 0) {
-    Move4(moveToDirectionX, moveToDirectionY, absX, 0);
-    if (abortRequested) return;
+    if (!MoveTrayX(moveToDirectionX, absX)) return;
   }
   if (absY > 0) {
     Move4(moveToDirectionX, moveToDirectionY, 0, absY);
     if (abortRequested) return;
   }
 
-  // Release at the existing raised travel height; no downward drop stroke.
+  // Release at the fixed lower carry plane; no downward drop stroke.
   if (!releaseCardAtTravelHeight()) return;
   if (abortRequested) return;
 
-  int moveBackDirectionX = (x >= 0) ? 0 : 1;
-  int moveBackDirectionY = (y >= 0) ? 1 : 0;
+  int moveBackDirectionX = (targetX >= 0) ? 0 : 1;
+  int moveBackDirectionY = (targetY >= 0) ? 1 : 0;
   // Return to pickup one axis at a time as the exact inverse of the outbound
   // move so both legs use the same motor loading and step geometry.
   if (absX > 0) {
-    Move4(moveBackDirectionX, moveBackDirectionY, absX, 0);
-    if (abortRequested) return;
+    if (!MoveTrayX(moveBackDirectionX, absX)) return;
   }
   if (absY > 0) {
     Move4(moveBackDirectionX, moveBackDirectionY, 0, absY);
     if (abortRequested) return;
   }
 
-  // Z has remained at full travel height throughout tray release.
-  // No Z correction is required before returning to pickup.
-  if (y != 0) { Move4(0, 0, 0, YCourseCorrection); }
-  if (x != 0) { Move4(0, 1, XCourseCorrection, 0); }
+  // The empty head returns horizontally at the same carry plane.
+  // Restore the fixed camera plane only after reaching pickup XY.
   if (abortRequested) return;
-
+  if (zPositionSteps != CARRY_DEPTH_STEPS) {
+    atHomePosition = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Return carry Z invalid");
+    return;
+  }
+  // Use the tracked coordinate, not an additional fixed homing stroke.
+  const long returnSteps = zPositionSteps;
+  Serial.println("<Info,Tray,returnFromZ=" + String(zPositionSteps) +
+                 ",returnSteps=" + String(returnSteps) + ">");
+  Move1(1, returnSteps, zespeed, false);
+  if (abortRequested) return;
+  Serial.println("<Info,Tray,returnToZ=" + String(zPositionSteps) + ">");
+  if (zPositionSteps != 0) {
+    atHomePosition = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Camera plane return invalid");
+    return;
+  }
   atHomePosition = true;
 }
 
 void Move4(boolean dir1, boolean dir3, short steps1, short steps2) {
+  stepXY(dir1, dir3, steps1, steps2, false);
+}
+
+boolean MoveTrayX(boolean direction, short steps) {
+  stepXY(direction, 0, steps, 0, true);
+  return !abortRequested;
+}
+
+boolean stopAtTrayXLimit(byte switchPin) {
+  if (digitalRead(switchPin) != ENDSTOP_TRIGGERED) return false;
+
+  atHomePosition = false;
+  loadingReturnReady = false;
+  loadingRecoveryRequired = true;
+  StopMachine();
+  REPORT_ERROR(EC_TRAY_X_LIMIT, switchPin == Xmax ? "Tray Xmax" : "Tray Xmin");
+  return true;
+}
+
+void stepXY(boolean dir1, boolean dir3, short steps1, short steps2, boolean guardTrayX) {
+  const byte xLimit = dir1 == 0 ? Xmax : Xmin;
+  unsigned short pulseDelay = speed;
+  if (guardTrayX && speed < TRAY_X_MIN_PULSE_DELAY_US) {
+    pulseDelay = TRAY_X_MIN_PULSE_DELAY_US;
+  }
+
   boolean dir2;
   if (dir1 == 0) {dir2 = 1;} else {dir2 = 0;}
   digitalWrite(Xdir, dir1);
@@ -1000,8 +1107,9 @@ void Move4(boolean dir1, boolean dir3, short steps1, short steps2) {
 
   for (short i = 0; (i < steps1 || i < steps2); i++) {
     if (abortRequested) break;
-    if ((i % 10) == 0) updateVacuumCarryPulse();
-    if ((machineStarted || loadingMotionActive) && (i % 25 == 0) && checkEmergencyStop()) break;
+    // Vacuum1 is intentionally off during gantry travel.
+    if ((i % 25 == 0) && checkEmergencyStop()) break;
+    if (guardTrayX && stopAtTrayXLimit(xLimit)) break;
 
     if (i < steps1) {
       digitalWrite(Xstep, HIGH);
@@ -1011,14 +1119,14 @@ void Move4(boolean dir1, boolean dir3, short steps1, short steps2) {
       digitalWrite(Ystep, HIGH);
       digitalWrite(E1step, HIGH);
     }
-    delayMicroseconds(speed);
+    delayMicroseconds(pulseDelay);
     digitalWrite(Xstep, LOW);
     digitalWrite(E0step, LOW);
     digitalWrite(Ystep, LOW);
     digitalWrite(E1step, LOW);
-    delayMicroseconds(speed);
+    delayMicroseconds(pulseDelay);
   }
-  updateVacuumCarryPulse();
+  if (guardTrayX && !abortRequested && steps1 > 0) stopAtTrayXLimit(xLimit);
 }
 
 void Move1CalibrationDown(long steps, short speed1) {
@@ -1031,9 +1139,12 @@ void Move1CalibrationDown(long steps, short speed1) {
   }
   if (steps > availableSteps) steps = availableSteps;
 
+  // Dedicated low-speed calibration jog; automatic timing is unchanged.
+  if (speed1 < 100) speed1 = 100;
   digitalWrite(Zdir, 0);
+  delayMicroseconds(10);
   for (long i = 0; i < steps; i++) {
-    if (abortRequested) break;
+    if (checkEmergencyStop()) break;
 
     digitalWrite(Zstep, HIGH);
     delayMicroseconds(speed1);
@@ -1043,8 +1154,40 @@ void Move1CalibrationDown(long steps, short speed1) {
   }
 }
 
-void Move1(boolean dir, long steps, short speed1) {
+// Check the physical upper switch independently of the software step counter.
+boolean stopAtUpperZLimit(boolean seekingUpper) {
+  if (digitalRead(Zmin) != ENDSTOP_TRIGGERED) return false;
+  digitalWrite(Zstep, LOW);
+  if (!seekingUpper) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingParked = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    Serial.print(F("<Info,Tray,upperLimitAtZ="));
+    Serial.print(zPositionSteps);
+    Serial.println(F(">"));
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Unexpected Z upper limit");
+  }
+  return true;
+}
+
+void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
   if (abortRequested) return;
+
+  // Diagnostic: use the proven manual-jog pulse interval for normal Z
+  // travel. The former 15% boost and short pulses can lose open-loop steps.
+  // Keep intentional endstop seeking at its existing timing.
+  if (!seekingUpper && speed1 < 100) speed1 = 100;
+  if (machineStarted && !seekingUpper && dir == 1 &&
+      (zPositionSteps < 0 || steps > zPositionSteps)) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Z target above camera plane");
+    return;
+  }
 
   if (dir == 0) {
     long availableSteps = Z_SOFT_MAX_STEPS - zPositionSteps;
@@ -1055,11 +1198,23 @@ void Move1(boolean dir, long steps, short speed1) {
     if (steps > availableSteps) steps = availableSteps;
   }
 
+  const bool traceReturn = machineStarted && !seekingUpper && dir == 1 &&
+      zPositionSteps == CARRY_DEPTH_STEPS && steps == CARRY_DEPTH_STEPS;
+  long nextTrace = 5000L;
   digitalWrite(Zdir, dir);
+  delayMicroseconds(10);
   for (long i = 0; i < steps; i++) {
+    if (traceReturn && i == nextTrace) {
+      Serial.print(F("<Info,Tray,returnProgressZ="));
+      Serial.print(zPositionSteps);
+      Serial.println(F(">"));
+      nextTrace += 5000L;
+    }
     if (abortRequested) break;
-    if ((i % 100L) == 0) updateVacuumCarryPulse();
-    if ((machineStarted || loadingMotionActive) && (i % 200L == 0) && checkEmergencyStop()) break;
+    // Vacuum outputs stay off during manual calibration.
+    if ((i % 200L == 0) && checkEmergencyStop()) break;
+    // Stop before issuing any further upward step, even during a home seek.
+    if (dir == 1 && stopAtUpperZLimit(seekingUpper)) return;
 
     digitalWrite(Zstep, HIGH);
     delayMicroseconds(speed1);
@@ -1070,9 +1225,11 @@ void Move1(boolean dir, long steps, short speed1) {
       zPositionSteps++;
     } else {
       zPositionSteps--;
+      // Also catch the switch on the final pulse of the requested move.
+      if (stopAtUpperZLimit(seekingUpper)) return;
     }
   }
-  updateVacuumCarryPulse();
+
 }
 
 void PrintLCD(String var1, String var2) {
@@ -1083,9 +1240,98 @@ void PrintLCD(String var1, String var2) {
   lcd.print(var2);
 }
 
-void ReadRange(byte var1) {
-  range[var1 - 1] = vl.readRange();
-  delay(10);
-  range[var1] = vl.readRange();
-  delay(10);
+// VL6180X single-shot sequence, equivalent to the installed driver's
+// readRange(), but with checked I2C transactions and bounded status polling.
+const char* tofFault = "none";
+uint16_t tofFaultReg = 0;
+int tofWireCode = 0;
+
+bool tofFail(const char* reason, uint16_t reg, int code) {
+  tofFault = reason;
+  tofFaultReg = reg;
+  tofWireCode = code;
+  return false;
+}
+
+bool tofRead8(uint16_t reg, uint8_t &value) {
+  Wire.clearWireTimeoutFlag();
+  Wire.beginTransmission((uint8_t)0x29);
+  Wire.write((uint8_t)(reg >> 8));
+  Wire.write((uint8_t)reg);
+  uint8_t rc = Wire.endTransmission(false);
+  if (Wire.getWireTimeoutFlag()) return tofFail("I2C address timeout", reg, rc);
+  if (rc != 0) return tofFail("I2C address error", reg, rc);
+  uint8_t count = Wire.requestFrom((uint8_t)0x29, (uint8_t)1);
+  if (Wire.getWireTimeoutFlag()) return tofFail("I2C read timeout", reg, count);
+  if (count != 1) return tofFail("I2C short read", reg, count);
+  int data = Wire.read();
+  if (data < 0) return tofFail("I2C empty read", reg, data);
+  value = (uint8_t)data;
+  return true;
+}
+
+bool tofWrite8(uint16_t reg, uint8_t value) {
+  Wire.clearWireTimeoutFlag();
+  Wire.beginTransmission((uint8_t)0x29);
+  Wire.write((uint8_t)(reg >> 8));
+  Wire.write((uint8_t)reg);
+  Wire.write(value);
+  uint8_t rc = Wire.endTransmission();
+  if (Wire.getWireTimeoutFlag()) return tofFail("I2C write timeout", reg, rc);
+  if (rc != 0) return tofFail("I2C write error", reg, rc);
+  return true;
+}
+
+bool tofWaitBit(uint16_t reg, uint8_t mask) {
+  unsigned long start = millis();
+  while (millis() - start < 500UL) {
+    if (machineStarted && checkEmergencyStop()) return false;
+    uint8_t value;
+    if (!tofRead8(reg, value)) return false;
+    if (value & mask) return true;
+    delay(2);
+  }
+  return tofFail("sensor status timeout", reg, 0);
+}
+
+bool tofReadSingle(uint8_t &value) {
+  return tofWaitBit(VL6180X_REG_RESULT_RANGE_STATUS, 0x01)
+      && tofWrite8(VL6180X_REG_SYSRANGE_START, 0x01)
+      && tofWaitBit(VL6180X_REG_RESULT_INTERRUPT_STATUS_GPIO, 0x04)
+      && tofRead8(VL6180X_REG_RESULT_RANGE_VAL, value)
+      && tofWrite8(VL6180X_REG_SYSTEM_INTERRUPT_CLEAR, 0x07);
+}
+
+bool ReadRange(byte var1) {
+  uint8_t first, second;
+  tofFault = "none";
+  tofFaultReg = 0;
+  tofWireCode = 0;
+  const bool wasStarted = machineStarted;
+  if (tofReadSingle(first)) {
+    delay(10);
+    if (tofReadSingle(second)) {
+      range[var1 - 1] = first;
+      range[var1] = second;
+      delay(10);
+      return true;
+    }
+  }
+  range[var1 - 1] = 255;
+  range[var1] = 255;
+  if (wasStarted && abortRequested) return false;
+  atHomePosition = false;
+  loadingReturnReady = false;
+  loadingRecoveryRequired = true;
+  StopMachine();
+  Serial.print(F("<Error,E502,ToF "));
+  Serial.print(tofFault);
+  Serial.print(F(" reg=0x"));
+  Serial.print(tofFaultReg, HEX);
+  Serial.print(F(" code="));
+  Serial.print(tofWireCode);
+  Serial.print(F(" z="));
+  Serial.print(zPositionSteps);
+  Serial.println(F(">"));
+  return false;
 }

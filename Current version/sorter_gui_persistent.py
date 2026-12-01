@@ -128,6 +128,23 @@ class ScannerGUI(BaseSorterGUI):
             self._last_saved_settings_text = None
 
         self.root.after(_AUTOSAVE_MS, self._autosave_session_settings)
+        self.root.after(1800, self._startup_arduino_firmware_check)
+
+    def _startup_arduino_firmware_check(self):
+        """Connect at GUI launch so stale Arduino firmware is updated automatically."""
+        try:
+            refresh_ports = getattr(self, "_refresh_serial_ports", None)
+            if callable(refresh_ports):
+                refresh_ports(log_result=False)
+            port = (self.serial_port_var.get() if hasattr(self, "serial_port_var") else "").strip()
+            if port and self.scanner and not getattr(self.scanner, "ser", None):
+                self.log_status(f"Checking Arduino firmware on {port}...")
+                self.connect_arduino()
+        except Exception as exc:
+            try:
+                self.log_status(f"Startup firmware check failed: {exc}", error=True)
+            except Exception:
+                pass
 
     def apply_compact_mode(self):
         """Preserve compact layout while keeping requested controls touch-sized."""
@@ -626,6 +643,10 @@ class ScannerGUI(BaseSorterGUI):
             if callable(original_recognize):
                 def gated_recognize(*args, **kwargs):
                     card_info = original_recognize(*args, **kwargs)
+                    # Server-authoritative decisions carry their own verification;
+                    # local GUI confidence values do not apply to this response.
+                    if isinstance(card_info, dict) and card_info.get("server_authority") is True:
+                        return card_info
                     if not self._passes_minimum_confidence(card_info):
                         return None
                     return card_info
