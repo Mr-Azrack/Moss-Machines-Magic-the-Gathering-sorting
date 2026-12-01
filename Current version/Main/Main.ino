@@ -27,7 +27,7 @@
 #define EC_LOADING_SEEK_FAIL    "E517"
 #define EC_TRAY_X_LIMIT          "E518"
 #define EC_CYCLE_STOPPED          "E519"
-#define FIRMWARE_ID             "MOSS-3DCC3472229D09DB"
+#define FIRMWARE_ID             "MOSS-1A0B0F3F016679F9"
 
 #define REPORT_ERROR(code, msg) \
   do { \
@@ -80,7 +80,7 @@ long zPositionSteps = 0;
 const long Z_SOFT_MAX_STEPS = 155000L;  // Automatic sorting travel cap.
 const long Z_MANUAL_CAL_MAX_STEPS = 155000L;  // Manual calibration maximum; keep manual jogs supervised.
 const short PICKUP_CONTACT_MM = 5;
-const long PICKUP_COMPRESSION_STEPS = 2805L;  // ~3.0 mm extra cup compression at Zcal 935.
+const long PICKUP_COMPRESSION_STEPS = 3740L;  // ~4.0 mm extra cup compression at Zcal 935.
 // Positive Z is downward from the fixed camera/home plane.
 const long CARRY_DEPTH_STEPS = 28050L;  // 30 mm at calibrated Zcal=935.
 const long MIN_EMPTY_CARRY_RANGE_MM = 30L; // Keep empty stack well separated from a held card.
@@ -103,11 +103,11 @@ const unsigned long LOADING_Z_SEEK_TIMEOUT_MS = 60000UL;
 const unsigned long LOADING_XY_SEEK_TIMEOUT_MS = 15000UL;
 const byte ENDSTOP_TRIGGERED = LOW;
 const unsigned short TRAY_X_MIN_PULSE_DELAY_US = 700;
-const uint16_t XY_RAMP_CRUISE_MIN_US = 700;
-const uint16_t Z_RAMP_CRUISE_MIN_US = 75;
-const uint32_t XY_RAMP_STEPS = 192;
-const uint32_t Z_RAMP_STEPS = 6000;
-const uint32_t Z_DOWN_SLOW_TAIL_STEPS = 3000;
+const uint16_t XY_RAMP_CRUISE_MIN_US = 600;
+const uint16_t Z_RAMP_CRUISE_MIN_US = 65;
+const uint32_t XY_RAMP_STEPS = 288;
+const uint32_t Z_RAMP_STEPS = 8800;
+const uint32_t Z_DOWN_SLOW_TAIL_STEPS = 4000;
 const short REJECT_TRAY = 33;
 const short REJECT_X_INSET_STEPS = 24;
 const short REJECT_Y_INSET_STEPS = 24;
@@ -1104,7 +1104,10 @@ boolean MoveTrayXY(boolean dirX, boolean dirY, short stepsX, short stepsY, bool 
   const byte yLimit = dirY ? Ymin : Ymax;
   const uint16_t cruise = speed > XY_RAMP_CRUISE_MIN_US ? speed : XY_RAMP_CRUISE_MIN_US;
   MotionRamp ramp;
-  ramp.configure(cruise * 2U, cruise, XY_RAMP_STEPS);
+  // Retain the proven initial/final pulse timing; extend the ramp for the
+  // higher cruise speed so acceleration does not exceed the previous profile.
+  const uint16_t start = cruise * 2U > 1400U ? cruise * 2U : 1400U;
+  ramp.configure(start, cruise, XY_RAMP_STEPS);
   digitalWrite(Xdir, dirX);
   digitalWrite(E0dir, !dirX);
   digitalWrite(Ydir, dirY);
@@ -1262,7 +1265,7 @@ void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
   MotionRamp ramp;
   if (ramped) {
     const uint16_t cruise = speed1 > Z_RAMP_CRUISE_MIN_US ? speed1 : Z_RAMP_CRUISE_MIN_US;
-    const uint16_t start = cruise * 2U;
+    const uint16_t start = cruise * 2U > 150U ? cruise * 2U : 150U;
     ramp.configure(start, cruise, Z_RAMP_STEPS);
   }
   const uint32_t slowTail = ramped && dir == 0 ? Z_DOWN_SLOW_TAIL_STEPS : 0;
