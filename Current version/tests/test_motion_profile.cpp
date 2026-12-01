@@ -53,6 +53,7 @@ int main(){
         testRamp(1400,600,288,n,0);
         testRamp(150,65,8800,n,0);
         testRamp(150,65,8800,n,4000);
+        testRamp(150,65,8800,n,2000);
     }
-    std::cout<<"PASS: "<<tested<<" XY vectors; exact reverse masks; 78 ramp profiles with bounds, symmetry and slow tail\n";
+    std::cout<<"PASS: "<<tested<<" XY vectors; exact reverse masks; 91 ramp profiles with bounds, symmetry and slow tail\n";
 }

@@ -27,7 +27,7 @@
 #define EC_LOADING_SEEK_FAIL    "E517"
 #define EC_TRAY_X_LIMIT          "E518"
 #define EC_CYCLE_STOPPED          "E519"
-#define FIRMWARE_ID             "MOSS-1A0B0F3F016679F9"
+#define FIRMWARE_ID             "MOSS-DD314CB4D329410C"
 
 #define REPORT_ERROR(code, msg) \
   do { \
@@ -107,7 +107,7 @@ const uint16_t XY_RAMP_CRUISE_MIN_US = 600;
 const uint16_t Z_RAMP_CRUISE_MIN_US = 65;
 const uint32_t XY_RAMP_STEPS = 288;
 const uint32_t Z_RAMP_STEPS = 8800;
-const uint32_t Z_DOWN_SLOW_TAIL_STEPS = 4000;
+const uint32_t Z_DOWN_SLOW_TAIL_STEPS = 2000;
 const short REJECT_TRAY = 33;
 const short REJECT_X_INSET_STEPS = 24;
 const short REJECT_Y_INSET_STEPS = 24;
@@ -1268,7 +1268,11 @@ void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
     const uint16_t start = cruise * 2U > 150U ? cruise * 2U : 150U;
     ramp.configure(start, cruise, Z_RAMP_STEPS);
   }
-  const uint32_t slowTail = ramped && dir == 0 ? Z_DOWN_SLOW_TAIL_STEPS : 0;
+  // Only the actual measured pickup descent starts at the sensing plane.
+  // The initial approach to that plane uses its normal triangular ramp,
+  // without a separate contact-speed tail.
+  const bool pickupDescent = ramped && dir == 0 && zPositionSteps == initial_pickup_distance;
+  const uint32_t slowTail = pickupDescent ? Z_DOWN_SLOW_TAIL_STEPS : 0;
   const bool traceReturn = machineStarted && !seekingUpper && dir == 1 &&
       zPositionSteps == CARRY_DEPTH_STEPS && steps == CARRY_DEPTH_STEPS;
   long nextTrace = 5000L;
