@@ -2,6 +2,7 @@
 #include <Stepper.h>
 #include <Wire.h>
 #include "Adafruit_VL6180X.h"
+#include "motion_profile.h"
 
 // ============================================================
 // ERROR CODES — mirrors error_codes.py on the PC side
@@ -26,7 +27,7 @@
 #define EC_LOADING_SEEK_FAIL    "E517"
 #define EC_TRAY_X_LIMIT          "E518"
 #define EC_CYCLE_STOPPED          "E519"
-#define FIRMWARE_ID             "MOSS-8FF1A0F4039EDA6D"
+#define FIRMWARE_ID             "MOSS-3606101984DA0056"
 
 #define REPORT_ERROR(code, msg) \
   do { \
@@ -102,6 +103,11 @@ const unsigned long LOADING_Z_SEEK_TIMEOUT_MS = 60000UL;
 const unsigned long LOADING_XY_SEEK_TIMEOUT_MS = 15000UL;
 const byte ENDSTOP_TRIGGERED = LOW;
 const unsigned short TRAY_X_MIN_PULSE_DELAY_US = 700;
+const uint16_t XY_RAMP_CRUISE_MIN_US = 700;
+const uint16_t Z_RAMP_CRUISE_MIN_US = 75;
+const uint32_t XY_RAMP_STEPS = 192;
+const uint32_t Z_RAMP_STEPS = 6000;
+const uint32_t Z_DOWN_SLOW_TAIL_STEPS = 3000;
 const short REJECT_TRAY = 33;
 const short REJECT_X_INSET_STEPS = 24;
 const short REJECT_Y_INSET_STEPS = 24;
@@ -1001,32 +1007,32 @@ void Tray(short var) {
 
   // Course correction is a destination trim. Include it in the outbound
   // target so the exact inverse return restores the pickup origin every cycle.
-  int targetX = Xcal * x + XCourseCorrection;
-  int targetY = Ycal * y + YCourseCorrection;
+  long targetX = (long)Xcal * x + XCourseCorrection;
+  long targetY = (long)Ycal * y + YCourseCorrection;
   if (var == REJECT_TRAY) {
     // Trim the back-right drop only. The same adjusted distance is used
     // for both legs so the pickup position does not accumulate any offset.
     targetX -= REJECT_X_INSET_STEPS;
     targetY -= REJECT_Y_INSET_STEPS;
   }
-  int absX = abs(targetX);
-  int absY = abs(targetY);
+  if (var < 1 || var > 34 || targetX < -32767L || targetX > 32767L ||
+      targetY < -32767L || targetY > 32767L) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_TRAY_X_LIMIT, "Invalid tray target");
+    return;
+  }
+  short absX = (short)labs(targetX);
+  short absY = (short)labs(targetY);
   Serial.println("<Info,Tray,target=" + String(var) +
                  ",xsteps=" + String(targetX) + ",ysteps=" + String(targetY) + ">");
   int moveToDirectionX = (targetX >= 0) ? 1 : 0;
   int moveToDirectionY = (targetY >= 0) ? 0 : 1;
 
-  // Move to the tray one axis at a time at the current travel speed. The
-  // reject-bin test showed that driving both XY motor pairs simultaneously at
-  // the faster setting could miss steps, stop between bins, and then make the
-  // full return overshoot the pickup origin.
-  if (absX > 0) {
-    if (!MoveTrayX(moveToDirectionX, absX)) return;
-  }
-  if (absY > 0) {
-    Move4(moveToDirectionX, moveToDirectionY, 0, absY);
-    if (abortRequested) return;
-  }
+  // Coordinated DDA moves both axes proportionally at the fixed carry plane.
+  if (!MoveTrayXY(moveToDirectionX, moveToDirectionY, absX, absY, false)) return;
 
   // Release at the fixed lower carry plane; no downward drop stroke.
   if (!releaseCardAtTravelHeight()) return;
@@ -1034,15 +1040,8 @@ void Tray(short var) {
 
   int moveBackDirectionX = (targetX >= 0) ? 0 : 1;
   int moveBackDirectionY = (targetY >= 0) ? 1 : 0;
-  // Return to pickup one axis at a time as the exact inverse of the outbound
-  // move so both legs use the same motor loading and step geometry.
-  if (absX > 0) {
-    if (!MoveTrayX(moveBackDirectionX, absX)) return;
-  }
-  if (absY > 0) {
-    Move4(moveBackDirectionX, moveBackDirectionY, 0, absY);
-    if (abortRequested) return;
-  }
+  // Reverse the outbound directions and DDA phase, not the calibrated offsets.
+  if (!MoveTrayXY(moveBackDirectionX, moveBackDirectionY, absX, absY, true)) return;
 
   // The empty head returns horizontally at the same carry plane.
   // Restore the fixed camera plane only after reaching pickup XY.
@@ -1075,8 +1074,63 @@ void Move4(boolean dir1, boolean dir3, short steps1, short steps2) {
   stepXY(dir1, dir3, steps1, steps2, false);
 }
 
-boolean MoveTrayX(boolean direction, short steps) {
-  stepXY(direction, 0, steps, 0, true);
+// Only automatic tray travel uses coordinated XY. Homing/manual movement
+// retains Move4's existing timing and intentional endstop-seek behavior.
+boolean stopAtTrayYLimit(byte switchPin) {
+  if (digitalRead(switchPin) != ENDSTOP_TRIGGERED) return false;
+  atHomePosition = false;
+  loadingReturnReady = false;
+  loadingRecoveryRequired = true;
+  StopMachine();
+  REPORT_ERROR(EC_TRAY_X_LIMIT, switchPin == Ymin ? "Tray Ymin" : "Tray Ymax");
+  return true;
+}
+
+boolean MoveTrayXY(boolean dirX, boolean dirY, short stepsX, short stepsY, bool reverse) {
+  if (abortRequested) return false;
+  if (!machineStarted || zPositionSteps != CARRY_DEPTH_STEPS ||
+      stepsX < 0 || stepsY < 0 || speed <= 0 || speed > 8000) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Invalid XY travel");
+    return false;
+  }
+  CoordinatedXY dda((uint32_t)stepsX, (uint32_t)stepsY, reverse);
+  if (!dda.ticks) return true;
+  // Homing establishes Xmax at dirX=0 and Ymin at dirY=1.
+  const byte xLimit = dirX ? Xmin : Xmax;
+  const byte yLimit = dirY ? Ymin : Ymax;
+  const uint16_t cruise = speed > XY_RAMP_CRUISE_MIN_US ? speed : XY_RAMP_CRUISE_MIN_US;
+  MotionRamp ramp;
+  ramp.configure(cruise * 2U, cruise, XY_RAMP_STEPS);
+  digitalWrite(Xdir, dirX);
+  digitalWrite(E0dir, !dirX);
+  digitalWrite(Ydir, dirY);
+  digitalWrite(E1dir, dirY);
+  delayMicroseconds(10);
+  Serial.print(F("<Info,Tray,xyTicks="));
+  Serial.print(dda.ticks);
+  Serial.print(F(",xyReverse="));
+  Serial.print(reverse ? 1 : 0);
+  Serial.println(F(">"));
+  for (uint32_t i = 0; i < dda.ticks; ++i) {
+    if (abortRequested || ((i % 25U == 0) && checkEmergencyStop())) return false;
+    if ((stepsX && stopAtTrayXLimit(xLimit)) ||
+        (stepsY && stopAtTrayYLimit(yLimit))) return false;
+    uint8_t mask = dda.next();
+    uint16_t halfUs = ramp.delayAt(i, dda.ticks);
+    if (mask & 1U) { digitalWrite(Xstep, HIGH); digitalWrite(E0step, HIGH); }
+    if (mask & 2U) { digitalWrite(Ystep, HIGH); digitalWrite(E1step, HIGH); }
+    delayMicroseconds(halfUs);
+    digitalWrite(Xstep, LOW); digitalWrite(E0step, LOW);
+    digitalWrite(Ystep, LOW); digitalWrite(E1step, LOW);
+    delayMicroseconds(halfUs);
+    // Check both moving axes after the final pulse as well.
+    if ((stepsX && stopAtTrayXLimit(xLimit)) ||
+        (stepsY && stopAtTrayYLimit(yLimit))) return false;
+  }
   return !abortRequested;
 }
 
@@ -1175,10 +1229,17 @@ boolean stopAtUpperZLimit(boolean seekingUpper) {
 void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
   if (abortRequested) return;
 
-  // Diagnostic: use the proven manual-jog pulse interval for normal Z
-  // travel. The former 15% boost and short pulses can lose open-loop steps.
-  // Keep intentional endstop seeking at its existing timing.
-  if (!seekingUpper && speed1 < 100) speed1 = 100;
+  // Ramp automatic Z only. Homing and manual calibration remain unchanged.
+  const bool ramped = machineStarted && !seekingUpper;
+  if (!ramped && !seekingUpper && speed1 < 100) speed1 = 100;
+  if (ramped && (speed1 <= 0 || speed1 > 8000)) {
+    atHomePosition = false;
+    loadingReturnReady = false;
+    loadingRecoveryRequired = true;
+    StopMachine();
+    REPORT_ERROR(EC_Z_TRAVEL_HEIGHT, "Invalid Z timing");
+    return;
+  }
   if (machineStarted && !seekingUpper && dir == 1 &&
       (zPositionSteps < 0 || steps > zPositionSteps)) {
     atHomePosition = false;
@@ -1198,6 +1259,13 @@ void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
     if (steps > availableSteps) steps = availableSteps;
   }
 
+  MotionRamp ramp;
+  if (ramped) {
+    const uint16_t cruise = speed1 > Z_RAMP_CRUISE_MIN_US ? speed1 : Z_RAMP_CRUISE_MIN_US;
+    const uint16_t start = cruise * 2U;
+    ramp.configure(start, cruise, Z_RAMP_STEPS);
+  }
+  const uint32_t slowTail = ramped && dir == 0 ? Z_DOWN_SLOW_TAIL_STEPS : 0;
   const bool traceReturn = machineStarted && !seekingUpper && dir == 1 &&
       zPositionSteps == CARRY_DEPTH_STEPS && steps == CARRY_DEPTH_STEPS;
   long nextTrace = 5000L;
@@ -1216,10 +1284,11 @@ void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
     // Stop before issuing any further upward step, even during a home seek.
     if (dir == 1 && stopAtUpperZLimit(seekingUpper)) return;
 
+    const uint16_t halfUs = ramped ? ramp.delayAt(i, steps, slowTail) : speed1;
     digitalWrite(Zstep, HIGH);
-    delayMicroseconds(speed1);
+    delayMicroseconds(halfUs);
     digitalWrite(Zstep, LOW);
-    delayMicroseconds(speed1);
+    delayMicroseconds(halfUs);
 
     if (dir == 0) {
       zPositionSteps++;

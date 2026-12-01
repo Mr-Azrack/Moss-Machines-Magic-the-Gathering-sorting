@@ -22,7 +22,7 @@ class EndstopParkingSafety(unittest.TestCase):
         x = body.index('digitalRead(Xmax)')
         self.assertLess(z, y)
         self.assertLess(y, x)
-        self.assertIn('Move1(1, 3, zespeed)', body)
+        self.assertIn('Move1(1, 3, zespeed, true)', body)
         self.assertIn('Move4(0, 1, 0, 5)', body)
         self.assertIn('Move4(0, 1, 3, 0)', body)
         self.assertIn('loadingParked = true;', body)
@@ -33,7 +33,7 @@ class EndstopParkingSafety(unittest.TestCase):
                           'releaseCardAtTravelHeight(', 'initial_pickup_distance']:
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, body)
-        self.assertIn('stopVacuumCarryPulse()', body)
+        self.assertIn('stopVacuum1()', body)
         self.assertIn('digitalWrite(Vacuum2, LOW)', body)
         self.assertIn('Z_ENDSTOP_MIN != ENDSTOP_TRIGGERED', body)
         self.assertIn('X_ENDSTOP_MAX != ENDSTOP_TRIGGERED', body)
@@ -42,7 +42,7 @@ class EndstopParkingSafety(unittest.TestCase):
     def test_return_uses_homing_offsets_and_z_descends_last(self):
         body = section('void ReturnFromLoading() {', '\nvoid StopMachine() {')
         xy = body.index('moveFromEndstopsToPickupXY()')
-        z = body.index('Move1(0, PICKUP_Z_FROM_LIMIT_STEPS, zspeed)')
+        z = body.index('Move1(0, PICKUP_Z_FROM_LIMIT_STEPS, zspeed, false)')
         ready = body.index('loadingReturnReady = true;')
         self.assertLess(xy, z)
         self.assertLess(z, ready)
@@ -57,7 +57,7 @@ class EndstopParkingSafety(unittest.TestCase):
         self.assertLess(x, y)
 
     def test_firmware_version_lets_gui_block_previous_firmware(self):
-        self.assertIn('#define FIRMWARE_ID             "MOSS-ENDSTOP-PARK-7"', source)
+        self.assertRegex(source, r'#define FIRMWARE_ID\s+"MOSS-[0-9A-F]{16}"')
         self.assertIn('if (Tempval1 == "QueryFirmware")', source)
         self.assertIn('response += ",parkmode=endstops3"', source)
         self.assertIn('response += ",recover="', source)
