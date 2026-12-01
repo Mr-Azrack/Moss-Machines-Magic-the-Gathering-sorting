@@ -27,7 +27,7 @@
 #define EC_LOADING_SEEK_FAIL    "E517"
 #define EC_TRAY_X_LIMIT          "E518"
 #define EC_CYCLE_STOPPED          "E519"
-#define FIRMWARE_ID             "MOSS-DD314CB4D329410C"
+#define FIRMWARE_ID             "MOSS-75B1CAB9A26199CC"
 
 #define REPORT_ERROR(code, msg) \
   do { \
@@ -105,6 +105,7 @@ const byte ENDSTOP_TRIGGERED = LOW;
 const unsigned short TRAY_X_MIN_PULSE_DELAY_US = 700;
 const uint16_t XY_RAMP_CRUISE_MIN_US = 600;
 const uint16_t Z_RAMP_CRUISE_MIN_US = 65;
+const uint16_t Z_UP_RAMP_CRUISE_MIN_US = 60;
 const uint32_t XY_RAMP_STEPS = 288;
 const uint32_t Z_RAMP_STEPS = 8800;
 const uint32_t Z_DOWN_SLOW_TAIL_STEPS = 2000;
@@ -1264,7 +1265,9 @@ void Move1(boolean dir, long steps, short speed1, boolean seekingUpper) {
 
   MotionRamp ramp;
   if (ramped) {
-    const uint16_t cruise = speed1 > Z_RAMP_CRUISE_MIN_US ? speed1 : Z_RAMP_CRUISE_MIN_US;
+    // Automatic lifts run faster; the downward contact profile is unchanged.
+    const uint16_t cruiseMin = dir == 1 ? Z_UP_RAMP_CRUISE_MIN_US : Z_RAMP_CRUISE_MIN_US;
+    const uint16_t cruise = speed1 > cruiseMin ? speed1 : cruiseMin;
     const uint16_t start = cruise * 2U > 150U ? cruise * 2U : 150U;
     ramp.configure(start, cruise, Z_RAMP_STEPS);
   }
